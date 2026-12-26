@@ -38,7 +38,7 @@ import kotlin.math.roundToInt
  *   BOOK_PLUS word registration morph, inline editor, split button, and candidate learning
  * - Modes: 12キー (kana) -> QWERTY (romaji + typo fix + canonical English) -> 数字, plus ☺記 emoji/symbols
  */
-class PantaInputMethodService : InputMethodService(), FitBoardView.KeyListener, FitBridge.Listener {
+class PantaInputMethodService : InputMethodService(), FitBoardView.KeyListener {
     private enum class KbMode { KANA_12, QWERTY, NUM, EMOJI }
 
     private lateinit var engine: PantaEngine
@@ -76,6 +76,28 @@ class PantaInputMethodService : InputMethodService(), FitBoardView.KeyListener, 
     private var lastTypoPrevRom = ""
     private var qwertyShifted = false
 
+    private val fitListener = object : FitBridge.Listener {
+        override fun onFitSettingsChanged() {
+            if (::fitBoard.isInitialized) fitBoard.reload(true)
+        }
+
+        override fun onFitHostChanged(host: FitBridge.Host?, trial: Boolean) {
+            if (!::boardHost.isInitialized) return
+            if (host != null) {
+                mode = KbMode.KANA_12
+                showBoardMode()
+                stripCard.visibility = View.INVISIBLE
+                candidateWrap.visibility = View.GONE
+                fitBoard.reload(false)
+                host.ready(fitBoard.width > 0)
+            } else {
+                stripCard.visibility = View.VISIBLE
+                renderBars()
+                fitBoard.reload(true)
+            }
+        }
+    }
+
     private val ghostRunnable = Runnable {
         if (engine.isGhostEnabled() && selectedIdx == null && rawKana.isNotEmpty()) {
             ghostHits = engine.findGhosts(rawKana)
@@ -92,7 +114,7 @@ class PantaInputMethodService : InputMethodService(), FitBoardView.KeyListener, 
         super.onCreate()
         engine = PantaEngine(this)
         c = Palette(this)
-        FitBridge.registerListener(this)
+        FitBridge.registerListener(fitListener)
         GlassStore.registerListener {
             handler.post {
                 if (::rootFrame.isInitialized) {
@@ -106,29 +128,9 @@ class PantaInputMethodService : InputMethodService(), FitBoardView.KeyListener, 
 
     override fun onDestroy() {
         dismissFlickPopup()
-        FitBridge.unregisterListener(this)
+        FitBridge.unregisterListener(fitListener)
         GlassStore.registerListener(null)
         super.onDestroy()
-    }
-
-    override fun onFitSettingsChanged() {
-        if (::fitBoard.isInitialized) fitBoard.reload(true)
-    }
-
-    override fun onFitHostChanged(host: FitBridge.Host?, trial: Boolean) {
-        if (!::boardHost.isInitialized) return
-        if (host != null) {
-            mode = KbMode.KANA_12
-            showBoardMode()
-            stripCard.visibility = View.INVISIBLE
-            candidateWrap.visibility = View.GONE
-            fitBoard.reload(false)
-            host.ready(fitBoard.width > 0)
-        } else {
-            stripCard.visibility = View.VISIBLE
-            renderBars()
-            fitBoard.reload(true)
-        }
     }
 
     override fun onWindowShown() {
