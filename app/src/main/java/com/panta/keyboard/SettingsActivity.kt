@@ -26,6 +26,12 @@ class SettingsActivity : AppCompatActivity() {
         root.addView(TextView(this).apply {
             text = "Panta Keyboard 設定"
             textSize = 22f
+            setPadding(0, 0, 0, 12)
+        })
+
+        root.addView(TextView(this).apply {
+            text = "※ キーボードを有効にする際、Android 標準の警告画面（「入力したすべてのテキストを収集できる可能性があります」）が表示されますが、これはすべてのサードパーティ製キーボードで必ず表示される OS の仕様です。本アプリはインターネット権限（INTERNET）を持たない完全オフライン動作のため、入力内容が外部へ送信されることはありません。"
+            textSize = 12.5f
             setPadding(0, 0, 0, 20)
         })
 
