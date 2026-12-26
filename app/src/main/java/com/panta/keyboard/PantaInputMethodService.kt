@@ -190,7 +190,7 @@ class PantaInputMethodService : InputMethodService(), FitBoardView.KeyListener {
             shiftState = ShiftState.OFF
             mode = when {
                 cls == InputType.TYPE_CLASS_NUMBER || cls == InputType.TYPE_CLASS_PHONE -> KbMode.NUM
-                isDirectEnglishField -> KbMode.EN
+                isDirectEnglishField -> KbMode.EN_12
                 else -> lastNormalMode
             }
         }
@@ -1172,12 +1172,27 @@ class PantaInputMethodService : InputMethodService(), FitBoardView.KeyListener {
 
         val sel = selectedIdx
         val hasSel = sel != null && sel in segments.indices
-        shrinkBtn.visibility = if (hasSel && segments[sel!!].read.length > 1) View.VISIBLE else View.GONE
-        extendBtn.visibility = if (hasSel && sel!! < segments.lastIndex) View.VISIBLE else View.GONE
-        splitBtn.visibility = if (hasSel && segments[sel!!].read.length > 1) View.VISIBLE else View.GONE
+        val canShrink = hasSel && segments[sel!!].read.length > 1
+        val canExtend = hasSel && sel!! < segments.lastIndex
+        val canSplit = hasSel && segments[sel!!].read.length > 1
+
+        // Keep arrow & split buttons at fixed pixel coordinates while composing (Zero-CLS)
+        val slotVis = if (!composing) View.GONE else if (hasSel) View.VISIBLE else View.INVISIBLE
+        shrinkBtn.visibility = slotVis
+        shrinkBtn.isEnabled = canShrink
+        shrinkBtn.alpha = if (canShrink) 1f else 0.28f
+
+        extendBtn.visibility = slotVis
+        extendBtn.isEnabled = canExtend
+        extendBtn.alpha = if (canExtend) 1f else 0.28f
+
+        splitBtn.visibility = slotVis
+        splitBtn.isEnabled = canSplit
+        splitBtn.alpha = if (canSplit) 1f else 0.28f
 
         val geminiReady = !isPasswordField && GeminiStore.isReady(this)
-        aiBtn.visibility = if (composing && !isPasswordField) View.VISIBLE else View.GONE
+        aiBtn.visibility = if (composing) (if (isPasswordField) View.INVISIBLE else View.VISIBLE) else View.GONE
+        aiBtn.isEnabled = composing && !isPasswordField
         aiBtn.background = roundBg(
             if (aiLoading) c.primaryContainer else if (geminiReady) c.surfaceHighest else Color.TRANSPARENT,
             12f
@@ -1342,7 +1357,7 @@ class PantaInputMethodService : InputMethodService(), FitBoardView.KeyListener {
                             "SYM" -> "?123"
                             "COMMA" -> if (isEnglish) "," else "、"
                             "DOT" -> if (isEnglish) "." else "。"
-                            "LANG" -> if (isEnglish) "あ" else "ABC"
+                            "LANG" -> if (isEnglish) "あ" else "英"
                             "SPACE" -> if (isEnglish) "English" else "日本語"
                             "RET" -> "改行"
                             else -> if (shiftState != ShiftState.OFF) k.uppercase() else k
@@ -1359,7 +1374,7 @@ class PantaInputMethodService : InputMethodService(), FitBoardView.KeyListener {
                             setOnClickListener {
                                 when (k) {
                                     "SYM" -> switchMode(KbMode.SYM_QWERTY)
-                                    "LANG" -> switchMode(if (isEnglish) KbMode.KANA_12 else KbMode.EN)
+                                    "LANG" -> switchMode(if (isEnglish) KbMode.KANA_12 else KbMode.EN_12)
                                     "COMMA" -> if (isEnglish) appendEnglish(",") else appendRomaji(",")
                                     "DOT" -> if (isEnglish) appendEnglish(".") else appendRomaji(".")
                                     "SPACE" -> handleConvertOrSpace()

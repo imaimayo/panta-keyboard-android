@@ -17,6 +17,8 @@
 - **Input Modes (Gboard-standard button positions & proportions)**:
   - `KANA_12` (Voronoi 12-key `FitBoardView`, default shape `標準` / `sample0`), `EN_12` (Voronoi 12-key English alphabet flick reusing user's calibrated key positions & flick angles, `FitShape.EN_ROWS`), `ROMAJI` / `EN` (Gboard 10-unit QWERTY: centered 9-key home row, Shift/BS `1.5`, bottom `?123 | , | lang | Space | . | Enter`), `NUM` (Gboard JP 5×4 12-key numpad `0.9/1.2/1.2/1.2/0.9`), `SYM_QWERTY` (Gboard QWERTY `?123` numbers+symbols), `EMOJI` (symbols).
   - `FitBoardView` key `15` (`あa1` / `a1あ`) cycles `KANA_12` → `EN_12` → `NUM` (`1あa` returns to `KANA_12`).
+  - Alphabet input defaults to `EN_12` (12-key English flick) for email/URL/password fields (`onStartInputView`) and the `ROMAJI` language switch key; `EN` (QWERTY) remains accessible via `ABC`.
+  - In `stripCard`, keep `shrinkBtn` (`<`), `extendBtn` (`>`), `splitBtn`, and `aiBtn` in fixed slots while composing (`View.INVISIBLE` / `alpha = 0.28f` when unavailable — never `View.GONE` per segment).
   - `EN_12` key `9` (`a/A`) toggles the last character's case while composing (or Shift when empty), and flick UP toggles Shift/Caps anytime.
 - **Continuous On-Device Learning (`HabitLearner.kt`)**:
   - Stores clamped additive offsets (`dx/dy` ±10 units, `da` ±22°) in `panta_habits` without mutating the user's saved `FitLayouts` shape.
