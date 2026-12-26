@@ -40,7 +40,7 @@ import kotlin.math.roundToInt
  *          数字/記号 (NUM), 記号 (EMOJI)
  */
 class PantaInputMethodService : InputMethodService(), FitBoardView.KeyListener {
-    private enum class KbMode { KANA_12, EN_12, ROMAJI, EN, NUM, EMOJI }
+    private enum class KbMode { KANA_12, EN_12, ROMAJI, EN, NUM, SYM_QWERTY, EMOJI }
     private enum class ShiftState { OFF, ONCE, CAPS }
 
     private data class UndoSnapshot(
@@ -80,6 +80,7 @@ class PantaInputMethodService : InputMethodService(), FitBoardView.KeyListener {
     private val handler = Handler(Looper.getMainLooper())
     private var mode = KbMode.KANA_12
     private var lastNormalMode = KbMode.KANA_12
+    private var lastQwertyMode = KbMode.EN
     private var shiftState = ShiftState.OFF
     private var lastShiftTapMs = 0L
     private var isPasswordField = false
@@ -440,8 +441,9 @@ class PantaInputMethodService : InputMethodService(), FitBoardView.KeyListener {
         val targetEn = target == KbMode.EN_12 || target == KbMode.EN
         val curEn = mode == KbMode.EN_12 || mode == KbMode.EN
         if (rawEnglish.isNotEmpty() && !targetEn) commitAll()
-        if ((rawKana.isNotEmpty() || romajiBuf.isNotEmpty()) && (targetEn || target == KbMode.NUM)) commitAll()
+        if ((rawKana.isNotEmpty() || romajiBuf.isNotEmpty()) && (targetEn || target == KbMode.NUM || target == KbMode.SYM_QWERTY)) commitAll()
         mode = target
+        if (target == KbMode.ROMAJI || target == KbMode.EN) lastQwertyMode = target
         if (!isDirectEnglishField && (target == KbMode.KANA_12 || target == KbMode.EN_12 || target == KbMode.ROMAJI || target == KbMode.EN)) {
             lastNormalMode = target
         }
@@ -1263,31 +1265,45 @@ class PantaInputMethodService : InputMethodService(), FitBoardView.KeyListener {
             KbMode.ROMAJI -> buildQwertyRows(isEnglish = false)
             KbMode.EN -> buildQwertyRows(isEnglish = true)
             KbMode.NUM -> buildNumRows()
+            KbMode.SYM_QWERTY -> buildSymQwertyRows()
             KbMode.EMOJI -> buildEmojiRows()
             KbMode.KANA_12, KbMode.EN_12 -> {}
         }
     }
 
+    private fun backspaceKeyView(iconDp: Float = 20f): View = FrameLayout(this).apply {
+        background = roundBg(c.surfaceHighest, 10f)
+        addView(ImageView(this@PantaInputMethodService).apply {
+            setImageResource(R.drawable.ic_lucide_backspace)
+            setColorFilter(c.onSurface)
+        }, FrameLayout.LayoutParams(dp(iconDp), dp(iconDp), Gravity.CENTER))
+        setOnClickListener { backspace() }
+    }
+
     private fun buildQwertyRows(isEnglish: Boolean) {
+        // Exact Gboard 10-unit grid:
+        // Row 0: q..p (10x1.0)
+        // Row 1: 0.5 spacer + a..l (9x1.0) + 0.5 spacer
+        // Row 2: Shift (1.5) + z..m (7x1.0) + BS (1.5)
+        // Row 3: ?123 (1.5) + ,/、(1.0) + Lang (1.0) + Space (4.0) + ./。(1.0) + Enter (1.5)
         val rows = listOf(
             listOf("q", "w", "e", "r", "t", "y", "u", "i", "o", "p"),
-            if (isEnglish) listOf("a", "s", "d", "f", "g", "h", "j", "k", "l", "'")
-            else listOf("a", "s", "d", "f", "g", "h", "j", "k", "l", "-"),
+            listOf("_SP", "a", "s", "d", "f", "g", "h", "j", "k", "l", "_SP"),
             listOf("SHIFT", "z", "x", "c", "v", "b", "n", "m", "BS"),
-            if (isEnglish) listOf("KANA", "ROMAJI", "NUM", "SPACE", ".", "RET")
-            else listOf("KANA", "EN", "NUM", "SPACE", ".", "RET")
+            listOf("SYM", "COMMA", "LANG", "SPACE", "DOT", "RET")
         )
         rows.forEach { row ->
             val r = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
             row.forEach { k ->
-                val fn = k in listOf("SHIFT", "BS", "KANA", "ROMAJI", "EN", "NUM", "SPACE", "RET")
+                if (k == "_SP") {
+                    r.addView(View(this), LinearLayout.LayoutParams(0, -1, 0.5f))
+                    return@forEach
+                }
+                val fn = k in listOf("SHIFT", "BS", "SYM", "LANG", "SPACE", "RET")
                 val weight = when (k) {
-                    "SPACE" -> 3.0f
-                    "RET" -> 1.35f
-                    "SHIFT", "BS", "NUM" -> 1.25f
-                    "KANA", "EN", "ROMAJI" -> 1.0f
-                    "." -> 0.85f
-                    else -> 1f
+                    "SPACE" -> 4.0f
+                    "SHIFT", "BS", "SYM", "RET" -> 1.5f
+                    else -> 1.0f
                 }
                 val view: View = when (k) {
                     "SHIFT" -> {
@@ -1315,21 +1331,14 @@ class PantaInputMethodService : InputMethodService(), FitBoardView.KeyListener {
                             setOnClickListener { handleShiftTap() }
                         }
                     }
-                    "BS" -> FrameLayout(this).apply {
-                        background = roundBg(c.surfaceHighest, 10f)
-                        addView(ImageView(this@PantaInputMethodService).apply {
-                            setImageResource(R.drawable.ic_lucide_backspace)
-                            setColorFilter(c.onSurface)
-                        }, FrameLayout.LayoutParams(dp(20f), dp(20f), Gravity.CENTER))
-                        setOnClickListener { backspace() }
-                    }
+                    "BS" -> backspaceKeyView(20f)
                     else -> {
                         val label = when (k) {
-                            "KANA" -> "あ"
-                            "ROMAJI" -> "ロ"
-                            "EN" -> "ABC"
-                            "NUM" -> "123"
-                            "SPACE" -> if (isEnglish) "English" else "ローマ字"
+                            "SYM" -> "?123"
+                            "COMMA" -> if (isEnglish) "," else "、"
+                            "DOT" -> if (isEnglish) "." else "。"
+                            "LANG" -> if (isEnglish) "あ" else "ABC"
+                            "SPACE" -> if (isEnglish) "English" else "日本語"
                             "RET" -> "改行"
                             else -> if (shiftState != ShiftState.OFF) k.uppercase() else k
                         }
@@ -1344,10 +1353,10 @@ class PantaInputMethodService : InputMethodService(), FitBoardView.KeyListener {
                             )
                             setOnClickListener {
                                 when (k) {
-                                    "KANA" -> switchMode(KbMode.KANA_12)
-                                    "ROMAJI" -> switchMode(KbMode.ROMAJI)
-                                    "EN" -> switchMode(KbMode.EN)
-                                    "NUM" -> switchMode(KbMode.NUM)
+                                    "SYM" -> switchMode(KbMode.SYM_QWERTY)
+                                    "LANG" -> switchMode(if (isEnglish) KbMode.KANA_12 else KbMode.EN)
+                                    "COMMA" -> if (isEnglish) appendEnglish(",") else appendRomaji(",")
+                                    "DOT" -> if (isEnglish) appendEnglish(".") else appendRomaji(".")
                                     "SPACE" -> handleConvertOrSpace()
                                     "RET" -> handleEnter()
                                     else -> if (isEnglish) appendEnglish(k) else appendRomaji(k)
@@ -1364,48 +1373,120 @@ class PantaInputMethodService : InputMethodService(), FitBoardView.KeyListener {
         }
     }
 
-    private fun buildNumRows() {
+    private fun buildSymQwertyRows() {
+        // Exact Gboard QWERTY ?123 layout (10-unit grid)
         val rows = listOf(
-            listOf("1", "2", "3", "-", "_", "BS"),
-            listOf("4", "5", "6", "/", "@", ":"),
-            listOf("7", "8", "9", "(", ")", "?"),
-            listOf("あ", "ABC", "0", ".", ",", "改行")
+            listOf("1", "2", "3", "4", "5", "6", "7", "8", "9", "0"),
+            listOf("@", "#", "$", "_", "&", "-", "+", "(", ")", "/"),
+            listOf("TILDE", "*", "\"", "'", ":", ";", "!", "?", "BS"),
+            listOf("BACK", ",", "NUMPAD", "SPACE", ".", "RET")
         )
         rows.forEach { row ->
             val r = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
             row.forEach { k ->
-                val fn = k in listOf("BS", "あ", "ABC", "改行")
+                val fn = k in listOf("BS", "BACK", "NUMPAD", "SPACE", "RET", "TILDE")
+                val weight = when (k) {
+                    "SPACE" -> 4.0f
+                    "BS", "BACK", "RET", "TILDE" -> 1.5f
+                    else -> 1.0f
+                }
                 val view: View = if (k == "BS") {
-                    FrameLayout(this).apply {
-                        background = roundBg(c.surfaceHighest, 10f)
-                        addView(ImageView(this@PantaInputMethodService).apply {
-                            setImageResource(R.drawable.ic_lucide_backspace)
-                            setColorFilter(c.onSurface)
-                        }, FrameLayout.LayoutParams(dp(20f), dp(20f), Gravity.CENTER))
-                        setOnClickListener { backspace() }
-                    }
+                    backspaceKeyView(20f)
                 } else {
+                    val label = when (k) {
+                        "TILDE" -> "~"
+                        "BACK" -> if (lastQwertyMode == KbMode.EN) "ABC" else "あ"
+                        "NUMPAD" -> "123"
+                        "SPACE" -> "空白"
+                        "RET" -> "改行"
+                        else -> k
+                    }
                     M3Views.text(
-                        this, k, if (fn) 13.5f else 17f,
-                        if (k == "改行") c.onPrimaryContainer else c.onSurface
+                        this, label, if (fn) 13f else 16.5f,
+                        if (k == "RET") c.onPrimaryContainer else c.onSurface
                     ).apply {
                         gravity = Gravity.CENTER
                         background = roundBg(
-                            if (k == "改行") c.primaryContainer else if (fn) c.surfaceHighest else c.surface,
-                            if (k == "改行") 20f else 10f
+                            if (k == "RET") c.primaryContainer else if (fn) c.surfaceHighest else c.surface,
+                            if (k == "RET" || k == "SPACE") 20f else 8f
                         )
                         setOnClickListener {
                             when (k) {
-                                "あ" -> switchMode(KbMode.KANA_12)
-                                "ABC" -> switchMode(KbMode.EN)
-                                "改行" -> handleEnter()
+                                "TILDE" -> currentInputConnection?.commitText("~", 1)
+                                "BACK" -> switchMode(lastQwertyMode)
+                                "NUMPAD" -> switchMode(KbMode.NUM)
+                                "SPACE" -> handleConvertOrSpace()
+                                "RET" -> handleEnter()
                                 else -> currentInputConnection?.commitText(k, 1)
                             }
                         }
                     }
                 }
-                r.addView(view, LinearLayout.LayoutParams(0, -1, 1f).apply {
+                r.addView(view, LinearLayout.LayoutParams(0, -1, weight).apply {
                     setMargins(dp(2.5f), dp(3f), dp(2.5f), dp(3f))
+                })
+            }
+            altBoard.addView(r, LinearLayout.LayoutParams(-1, 0, 1f))
+        }
+    }
+
+    private fun buildNumRows() {
+        // Exact Gboard JP 12-key numpad proportions (0.9, 1.2, 1.2, 1.2, 0.9) matching FitBoardView
+        val rows = listOf(
+            listOf("UNDO", "1", "2", "3", "BS"),
+            listOf("LEFT", "4", "5", "6", "RIGHT"),
+            listOf("SYM", "7", "8", "9", "SPACE"),
+            listOf("MODE", "-", "0", ".", "RET")
+        )
+        rows.forEach { row ->
+            val r = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            row.forEachIndexed { colIdx, k ->
+                val weight = if (colIdx == 0 || colIdx == 4) 0.9f else 1.2f
+                val fn = colIdx == 0 || colIdx == 4
+                val view: View = when (k) {
+                    "UNDO" -> FrameLayout(this).apply {
+                        background = roundBg(c.surfaceHighest, 8f)
+                        addView(ImageView(this@PantaInputMethodService).apply {
+                            setImageDrawable(LucideIcon(LucideIcon.UNDO, c.onSurface))
+                        }, FrameLayout.LayoutParams(dp(20f), dp(20f), Gravity.CENTER))
+                        setOnClickListener { performUndo() }
+                    }
+                    "BS" -> backspaceKeyView(20f)
+                    else -> {
+                        val label = when (k) {
+                            "LEFT" -> "◀"
+                            "RIGHT" -> "▶"
+                            "SYM" -> "記号"
+                            "SPACE" -> "空白"
+                            "MODE" -> "1あa"
+                            "RET" -> "改行"
+                            else -> k
+                        }
+                        M3Views.text(
+                            this, label, if (fn) (if (label.length <= 2) 14f else 12.5f) else 20f,
+                            if (k == "RET") c.onPrimaryContainer else c.onSurface
+                        ).apply {
+                            gravity = Gravity.CENTER
+                            background = roundBg(
+                                if (k == "RET") c.primaryContainer else if (fn) c.surfaceHighest else c.surface,
+                                if (k == "RET" || k == "MODE") 13f else 8f
+                            )
+                            setOnClickListener {
+                                when (k) {
+                                    "LEFT" -> moveCursorOrFocus(-1)
+                                    "RIGHT" -> moveCursorOrFocus(1)
+                                    "SYM" -> switchMode(KbMode.EMOJI)
+                                    "SPACE" -> handleConvertOrSpace()
+                                    "MODE" -> switchMode(KbMode.KANA_12)
+                                    "RET" -> handleEnter()
+                                    else -> currentInputConnection?.commitText(k, 1)
+                                }
+                            }
+                        }
+                    }
+                }
+                r.addView(view, LinearLayout.LayoutParams(0, -1, weight).apply {
+                    setMargins(dp(2.5f), dp(2.5f), dp(2.5f), dp(2.5f))
                 })
             }
             altBoard.addView(r, LinearLayout.LayoutParams(-1, 0, 1f))
@@ -1417,20 +1498,14 @@ class PantaInputMethodService : InputMethodService(), FitBoardView.KeyListener {
             listOf("「", "」", "（", "）", "【", "】", "〜", "…"),
             listOf("、", "。", "！", "？", "・", "：", "；", "ー"),
             listOf("※", "★", "☆", "○", "●", "◎", "→", "←"),
-            listOf("あ", "ロ", "ABC", "123", "BS")
+            listOf("あ", "英", "ABC", "123", "BS")
         )
         rows.forEachIndexed { rIdx, row ->
             val r = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
             row.forEach { k ->
+                val weight = if (rIdx == 3 && k == "BS") 1.3f else 1f
                 val view: View = if (k == "BS") {
-                    FrameLayout(this).apply {
-                        background = roundBg(c.surfaceHighest, 10f)
-                        addView(ImageView(this@PantaInputMethodService).apply {
-                            setImageResource(R.drawable.ic_lucide_backspace)
-                            setColorFilter(c.onSurface)
-                        }, FrameLayout.LayoutParams(dp(19f), dp(19f), Gravity.CENTER))
-                        setOnClickListener { backspace() }
-                    }
+                    backspaceKeyView(19f)
                 } else {
                     M3Views.text(this, k, 14.5f, c.onSurface).apply {
                         gravity = Gravity.CENTER
@@ -1438,7 +1513,7 @@ class PantaInputMethodService : InputMethodService(), FitBoardView.KeyListener {
                         setOnClickListener {
                             when (k) {
                                 "あ" -> switchMode(KbMode.KANA_12)
-                                "ロ" -> switchMode(KbMode.ROMAJI)
+                                "英" -> switchMode(KbMode.EN_12)
                                 "ABC" -> switchMode(KbMode.EN)
                                 "123" -> switchMode(KbMode.NUM)
                                 else -> onKanaText(k)
@@ -1446,7 +1521,7 @@ class PantaInputMethodService : InputMethodService(), FitBoardView.KeyListener {
                         }
                     }
                 }
-                r.addView(view, LinearLayout.LayoutParams(0, -1, 1f).apply {
+                r.addView(view, LinearLayout.LayoutParams(0, -1, weight).apply {
                     setMargins(dp(2.5f), dp(3f), dp(2.5f), dp(3f))
                 })
             }

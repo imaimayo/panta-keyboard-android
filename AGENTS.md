@@ -14,9 +14,9 @@
   - Never hardcode or commit API keys; encrypt user-entered keys at rest via Android Keystore AES-GCM in `panta_gemini_secrets`.
   - Always guard against stale in-flight responses via generation counter + input snapshot match.
   - Always skip Gemini, learning, and auto-correction on password/PIN fields (`EditorInfo.inputType`).
-- **Input Modes**:
-  - `KANA_12` (Voronoi 12-key `FitBoardView`), `EN_12` (Voronoi 12-key English alphabet flick reusing user's calibrated key positions & flick angles, `FitShape.EN_ROWS`), `ROMAJI` (QWERTY romaji-to-kana), `EN` (direct QWERTY English alphabet with Shift/double-tap Caps Lock), `NUM` (numbers + URL/email symbols), `EMOJI` (symbols).
-  - `FitBoardView` key `15` (`あa1` / `a1あ`) cycles `KANA_12` → `EN_12` → `NUM`.
+- **Input Modes (Gboard-standard button positions & proportions)**:
+  - `KANA_12` (Voronoi 12-key `FitBoardView`, default shape `標準` / `sample0`), `EN_12` (Voronoi 12-key English alphabet flick reusing user's calibrated key positions & flick angles, `FitShape.EN_ROWS`), `ROMAJI` / `EN` (Gboard 10-unit QWERTY: centered 9-key home row, Shift/BS `1.5`, bottom `?123 | , | lang | Space | . | Enter`), `NUM` (Gboard JP 5×4 12-key numpad `0.9/1.2/1.2/1.2/0.9`), `SYM_QWERTY` (Gboard QWERTY `?123` numbers+symbols), `EMOJI` (symbols).
+  - `FitBoardView` key `15` (`あa1` / `a1あ`) cycles `KANA_12` → `EN_12` → `NUM` (`1あa` returns to `KANA_12`).
   - `EN_12` key `9` (`a/A`) toggles the last character's case while composing (or Shift when empty), and flick UP toggles Shift/Caps anytime.
 - **Continuous On-Device Learning (`HabitLearner.kt`)**:
   - Stores clamped additive offsets (`dx/dy` ±10 units, `da` ±22°) in `panta_habits` without mutating the user's saved `FitLayouts` shape.

@@ -628,10 +628,14 @@ final class FitBoardView extends View {
             ic.setBounds(-s / 2, -s / 2, s / 2, s / 2);
             ic.draw(canvas);
         } else if (i == 16) {
-            textPaint.setColor(color);
-            textPaint.setTypeface(Typeface.DEFAULT_BOLD);
-            textPaint.setTextSize(dp(18f));
-            canvas.drawText("⌫", 0f, -(textPaint.ascent() + textPaint.descent()) / 2f, textPaint);
+            android.graphics.drawable.Drawable ic = getContext().getDrawable(R.drawable.ic_lucide_backspace);
+            if (ic != null) {
+                ic = ic.mutate();
+                ic.setTint(color);
+                int s = Math.round(dp(22f));
+                ic.setBounds(-s / 2, -s / 2, s / 2, s / 2);
+                ic.draw(canvas);
+            }
         } else if (i >= FitShape.KANA) {
             boolean useEn = englishMode && FitBridge.host() == null;
             String label = OTHERS[i - FitShape.KANA];

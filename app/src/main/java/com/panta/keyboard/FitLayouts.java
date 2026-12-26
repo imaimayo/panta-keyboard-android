@@ -34,7 +34,7 @@ final class FitLayouts {
 
     static FitLayouts load(Context ctx) {
         FitLayouts l = new FitLayouts();
-        l.cur = sampleId(1); // "右手の親指" default sample matching Panta-Morphe
+        l.cur = sampleId(0); // "標準" straight Gboard grid default
         try {
             String raw = prefs(ctx).getString(DATA, "");
             if (raw == null || raw.isEmpty()) return l;

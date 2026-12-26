@@ -32,18 +32,18 @@ jobs:
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: PantaKeyboard-v3.3.0
-          path: app/build/outputs/apk/debug/PantaKeyboard-v3.3.0-debug.apk
+          name: PantaKeyboard-v3.4.0
+          path: app/build/outputs/apk/debug/PantaKeyboard-v3.4.0-debug.apk
 
-      - name: Upload APK to Release v3.3.0
+      - name: Upload APK to Release v3.4.0
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          cp app/build/outputs/apk/debug/PantaKeyboard-v3.3.0-debug.apk PantaKeyboard-v3.3.0.apk
-          if gh release view v3.3.0 >/dev/null 2>&1; then
-            gh release upload v3.3.0 PantaKeyboard-v3.3.0.apk --clobber
+          cp app/build/outputs/apk/debug/PantaKeyboard-v3.4.0-debug.apk PantaKeyboard-v3.4.0.apk
+          if gh release view v3.4.0 >/dev/null 2>&1; then
+            gh release upload v3.4.0 PantaKeyboard-v3.4.0.apk --clobber
           else
-            gh release create v3.3.0 PantaKeyboard-v3.3.0.apk \
-              --title "Panta Keyboard v3.3.0" \
-              --notes "使用中の自動学習（HabitLearner）：確定された押し位置・フリック角度癖を安全上限付きEMAで微調整（Backspace/Undoで破棄・ベース形状は非破壊）/ 採用した打ち間違い訂正を端末内に記憶して次回0msオフライン補正（戻す押下で抑止）/ よく使う文節の続きをゴースト予測に表示 / 設定画面で学習の進み具合確認＆一括リセット対応"
+            gh release create v3.4.0 PantaKeyboard-v3.4.0.apk \
+              --title "Panta Keyboard v3.4.0" \
+              --notes "Google標準キーボード（Gboard）準拠のボタン配置・比率に統一：QWERTY（2段目中央寄せ9キー、下段 ?123 / , / 言語 / Space / . / 改行）、QWERTY用 ?123 記号・数字配列、12キー用5×4テンキー（Undo/◀/記号/1あa・⌫/▶/空白/改行）、12キー初期形状を「標準」に設定・⌫をモノラインアイコン統一"
           fi
