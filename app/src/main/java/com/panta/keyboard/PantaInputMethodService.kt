@@ -771,13 +771,16 @@ class PantaInputMethodService : InputMethodService(), FitBoardView.KeyListener {
     private fun checkOfflineTypoCorrection() {
         if (rawEnglish.isNotEmpty()) {
             if (rawEnglish == lastAutoFixedSource) return
-            val fixed = engine.suggestEnglishFix(rawEnglish) ?: return
+            if (engine.learningEnabled && HabitLearner.isSuppressed(this, rawEnglish)) return
+            val learned = if (engine.learningEnabled) HabitLearner.lookupTypo(this, rawEnglish) else null
+            val fixed = learned ?: engine.suggestEnglishFix(rawEnglish) ?: return
             if (fixed != rawEnglish) {
                 saveUndoSnapshot()
                 val before = rawEnglish
                 rawEnglish = fixed
                 lastAutoFixedSource = fixed
-                showTypoMessage("自動補正: $before → $fixed")
+                pendingTypoPair = before to fixed
+                showTypoMessage(if (learned != null) "学習補正: $before → $fixed" else "自動補正: $before → $fixed")
                 updateComposing()
                 renderBars()
             }
@@ -786,17 +789,35 @@ class PantaInputMethodService : InputMethodService(), FitBoardView.KeyListener {
 
         val combined = (rawKana + romajiBuf)
         if (combined.isEmpty() || combined == lastAutoFixedSource) return
+        if (engine.learningEnabled && HabitLearner.isSuppressed(this, combined)) return
+
+        // 0. Learned personal typo corrections (0 ms offline reuse)
+        if (engine.learningEnabled) {
+            val learned = HabitLearner.lookupTypo(this, combined)
+            if (learned != null && learned != combined) {
+                saveUndoSnapshot()
+                rawKana = learned
+                romajiBuf = ""
+                lastAutoFixedSource = learned
+                pendingTypoPair = combined to learned
+                showTypoMessage("学習補正: $combined → $learned")
+                updateSegments(scheduleAi = false)
+                return
+            }
+        }
 
         // 1. QWERTY romaji typo map
         if (mode == KbMode.ROMAJI) {
             val lower = combined.lowercase()
             val romLower = romajiBuf.lowercase()
             for ((wrong, right) in engine.romajiTypoMap) {
+                if (engine.learningEnabled && HabitLearner.isSuppressed(this, wrong)) continue
                 if (lower.endsWith(wrong) || romLower.endsWith(wrong)) {
                     saveUndoSnapshot()
                     rawKana = if (romLower.endsWith(wrong)) rawKana + right else right
                     romajiBuf = ""
                     lastAutoFixedSource = rawKana
+                    pendingTypoPair = wrong to right
                     showTypoMessage("自動補正: $wrong → $right")
                     updateSegments(scheduleAi = false)
                     return
@@ -812,6 +833,7 @@ class PantaInputMethodService : InputMethodService(), FitBoardView.KeyListener {
                 val before = rawKana
                 rawKana = suggested
                 lastAutoFixedSource = suggested
+                pendingTypoPair = before to suggested
                 showTypoMessage("自動補正: $before → $suggested")
                 updateSegments(scheduleAi = false)
             }
@@ -845,6 +867,7 @@ class PantaInputMethodService : InputMethodService(), FitBoardView.KeyListener {
                     saveUndoSnapshot()
                     rawEnglish = res.text
                     lastAutoFixedSource = res.text
+                    pendingTypoPair = targetEn to res.text
                     showTypoMessage("Gemini 訂正: $targetEn → ${res.text}")
                     updateComposing()
                 } else if (manual && res != null) {
@@ -895,6 +918,7 @@ class PantaInputMethodService : InputMethodService(), FitBoardView.KeyListener {
                 showGhostList = false
                 lastAutoFixedSource = rawKana
                 if (res.corrected && changedRead) {
+                    pendingTypoPair = fullInput to res.correctedInput
                     showTypoMessage("Gemini 訂正: $fullInput → ${res.correctedInput}")
                 }
                 updateComposing()

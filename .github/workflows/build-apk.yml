@@ -32,18 +32,18 @@ jobs:
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: PantaKeyboard-v3.5.3
-          path: app/build/outputs/apk/debug/PantaKeyboard-v3.5.3-debug.apk
+          name: PantaKeyboard-v3.5.4
+          path: app/build/outputs/apk/debug/PantaKeyboard-v3.5.4-debug.apk
 
-      - name: Upload APK to Release v3.5.3
+      - name: Upload APK to Release v3.5.4
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          cp app/build/outputs/apk/debug/PantaKeyboard-v3.5.3-debug.apk PantaKeyboard-v3.5.3.apk
-          if gh release view v3.5.3 >/dev/null 2>&1; then
-            gh release upload v3.5.3 PantaKeyboard-v3.5.3.apk --clobber
+          cp app/build/outputs/apk/debug/PantaKeyboard-v3.5.4-debug.apk PantaKeyboard-v3.5.4.apk
+          if gh release view v3.5.4 >/dev/null 2>&1; then
+            gh release upload v3.5.4 PantaKeyboard-v3.5.4.apk --clobber
           else
-            gh release create v3.5.3 PantaKeyboard-v3.5.3.apk \
-              --title "Panta Keyboard v3.5.3" \
-              --notes "入力した先頭（前）の文節から順に変換候補を表示し、候補タップで1文節ずつ確定して次の文節へ自動送出できるよう改善（未選択時も先頭文節を控えめにハイライト表示・確定後は候補欄を先頭へ自動スクロール）"
+            gh release create v3.5.4 PantaKeyboard-v3.5.4.apk \
+              --title "Panta Keyboard v3.5.4" \
+              --notes "学習したフリック角度（da）のみが更新された場合にも次回キーボード表示時に確実に反映されるよう FitBoardView.same() を修正 / Gemini・オフライン自動補正で採用した修正パターンを HabitLearner に保存し、次回は通信なし 0 ms で「学習補正」として再利用できるよう接続（戻す押下時の抑止も全補正経路へ適用）"
           fi

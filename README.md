@@ -2,7 +2,7 @@
 
 [nanbeimerco/Panta-Morphe](https://github.com/nanbeimerco/Panta-Morphe) の中核機能とデザイン（Material 3 Expressive UI・Lucide アイコン・液体ガラス・公式アプリアイコン）を単独 Android `InputMethodService` として移植した日本語・英語キーボードです。
 
-## 主な機能（v3.5.3）
+## 主な機能（v3.5.4）
 
 - **Google Mozc OSS バイナリ辞書（`PBD1`）+ コスト駆動 Viterbi DP（高速応答・高精度変換）**
   - 実運用の単語コスト値を持つ **Google Mozc OSS 辞書**（BSD-3-Clause / IPAdic・約 **12.7万読み / 17.2万候補**＋活用語幹 **4,670件**、`assets/ja_dict.gz` 約 1.6 MB）をフラット配列バイナリ形式（`PBD1`）で同梱

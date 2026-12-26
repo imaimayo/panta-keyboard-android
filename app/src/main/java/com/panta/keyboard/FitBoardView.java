@@ -301,6 +301,9 @@ final class FitBoardView extends View {
         for (int i = 0; i < a.length; i++) {
             if (a[i].x != b[i].x || a[i].y != b[i].y || a[i].t != b[i].t
                 || a[i].w != b[i].w || a[i].h != b[i].h) return false;
+            for (int d = 0; d < 4; d++) {
+                if (Float.compare(a[i].a[d], b[i].a[d]) != 0) return false;
+            }
         }
         return true;
     }
