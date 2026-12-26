@@ -21,7 +21,7 @@ class PantaEngine(context: Context) {
     private val learnedOrder = mutableMapOf<String, MutableList<String>>()
 
     var hideCandidatesUntilFocus: Boolean
-        get() = prefs.getBoolean("strip.hide_candidates_until_focus", true)
+        get() = prefs.getBoolean("strip.hide_candidates_until_focus", false)
         set(value) = prefs.edit().putBoolean("strip.hide_candidates_until_focus", value).apply()
 
     var autoCanonicalEnabled: Boolean

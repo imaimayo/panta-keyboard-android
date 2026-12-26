@@ -32,18 +32,18 @@ jobs:
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: PantaKeyboard-v3.4.0
-          path: app/build/outputs/apk/debug/PantaKeyboard-v3.4.0-debug.apk
+          name: PantaKeyboard-v3.5.0
+          path: app/build/outputs/apk/debug/PantaKeyboard-v3.5.0-debug.apk
 
-      - name: Upload APK to Release v3.4.0
+      - name: Upload APK to Release v3.5.0
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          cp app/build/outputs/apk/debug/PantaKeyboard-v3.4.0-debug.apk PantaKeyboard-v3.4.0.apk
-          if gh release view v3.4.0 >/dev/null 2>&1; then
-            gh release upload v3.4.0 PantaKeyboard-v3.4.0.apk --clobber
+          cp app/build/outputs/apk/debug/PantaKeyboard-v3.5.0-debug.apk PantaKeyboard-v3.5.0.apk
+          if gh release view v3.5.0 >/dev/null 2>&1; then
+            gh release upload v3.5.0 PantaKeyboard-v3.5.0.apk --clobber
           else
-            gh release create v3.4.0 PantaKeyboard-v3.4.0.apk \
-              --title "Panta Keyboard v3.4.0" \
-              --notes "Google標準キーボード（Gboard）準拠のボタン配置・比率に統一：QWERTY（2段目中央寄せ9キー、下段 ?123 / , / 言語 / Space / . / 改行）、QWERTY用 ?123 記号・数字配列、12キー用5×4テンキー（Undo/◀/記号/1あa・⌫/▶/空白/改行）、12キー初期形状を「標準」に設定・⌫をモノラインアイコン統一"
+            gh release create v3.5.0 PantaKeyboard-v3.5.0.apk \
+              --title "Panta Keyboard v3.5.0" \
+              --notes "変換候補精度の抜本改善：変換辞書を Google Mozc OSS（BSD-3-Clause / IPAdic・実運用コスト値付き 約8.5万語＋活用語幹4,785件）へ刷新し、古風なSKK候補順（此/其/迚も/真風など）を完全解消 / Viterbi DP を実コスト値駆動に最適化（30文テストで高精度確認）/ 入力直後から下の候補欄を表示（デフォルトON・1文字助詞の直前文節を自動表示）"
           fi

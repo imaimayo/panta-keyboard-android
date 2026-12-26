@@ -310,7 +310,7 @@ class SettingsActivity : Activity() {
 
         list.addView(M3Views.text(
             this,
-            "本アプリは Panta-Morphe の「12キーの形」「液体ガラス」「Material 3 Expressive UI」「Lucide アイコン」を単独 Android IME として移植し、SKK-JISYO.ML（GPL-2.0 / 約4.5万語）＋ Viterbi DP 文節分割・英語フリック＆直接入力・使用中の自動学習・Gemini AI 訂正＆文脈変換を追加したものです。\n※ 学習データと API キー（Android Keystore AES-GCM 暗号化）は端末内にのみ保存され、パスワード欄・PIN 欄の入力内容は外部送信・学習されません。",
+            "本アプリは Panta-Morphe の「12キーの形」「液体ガラス」「Material 3 Expressive UI」「Lucide アイコン」を単独 Android IME として移植し、Google Mozc OSS 辞書（BSD-3-Clause / IPAdic・約8.5万語）＋ コスト駆動 Viterbi DP 文節分割・英語フリック＆直接入力・使用中の自動学習・Gemini AI 訂正＆文脈変換を追加したものです。\n※ 学習データと API キー（Android Keystore AES-GCM 暗号化）は端末内にのみ保存され、パスワード欄・PIN 欄の入力内容は外部送信・学習されません。",
             11.5f,
             c.onSurfaceVariant
         ).apply {

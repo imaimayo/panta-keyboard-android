@@ -3,11 +3,11 @@
 ## Project Architecture
 - **Standalone Android IME** (`minSdk = 26`, `targetSdk = 34`, Kotlin + Java, zero heavy external SDKs — only `androidx.core:core-ktx` and `androidx.appcompat`).
 - **Offline Japanese Engine**:
-  - `JapaneseLexicon.kt` loads `app/src/main/assets/ja_dict.gz` (compiled from `SKK-JISYO.ML`, GPL-2.0, via `scripts/build_dict.py`).
-  - Core everyday nouns, modern katakana, greetings, and high-frequency verbs/adjectives take priority over raw SKK ordering.
-  - Uses Viterbi/DP minimum-cost segmentation with category transition penalties so single-char particles (`は/が/を/に/で/の/と/も/へ/や/か`) never shatter unknown words or word starts.
+  - `JapaneseLexicon.kt` loads `app/src/main/assets/ja_dict.gz` (compiled from Google **Mozc OSS** dictionary, BSD-3-Clause / NAIST IPAdic, via `scripts/build_dict.py`: ~85k cost-ranked readings + ~4.8k verb/adjective stems).
+  - Core everyday nouns, demonstratives (`これ/それ/ここ/そこ/いつ/どう/そう/はい`), modern katakana, greetings, and high-frequency verbs/adjectives take priority over raw dictionary ordering (fixing slang/homophone quirks like `ちゅう=厨` or `みち=満ち`).
+  - Uses cost-driven Viterbi/DP minimum-cost segmentation (`segPen = 3800`) with category transition penalties so single-char particles (`は/が/を/に/で/の/と/も/へ/や/か`) never shatter unknown words or word starts.
   - Keep `Cat.UNKNOWN` segments in original hiragana during DP backtracking and never emit auto-generated katakana ahead of hiragana (otherwise mid-typed words turn into katakana while typing).
-  - Never revert to greedy left-to-right longest-prefix matching.
+  - Never revert to greedy left-to-right longest-prefix matching or unranked SKK ordering.
 - **Gemini AI Integration (`GeminiStore.kt`, `GeminiClient.kt`)**:
   - Default model: `gemini-3.5-flash-lite` (selectable presets + custom model ID).
   - Gemini 3.5+ REST rules: do **NOT** send deprecated `temperature`, `top_p`, `top_k`, or `candidate_count`; use `generationConfig.thinkingConfig.thinkingLevel = "minimal"` for Gemini 3+/4+/Helium models; send API key via `x-goog-api-key` header (never URL query params).

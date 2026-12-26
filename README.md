@@ -2,8 +2,12 @@
 
 [nanbeimerco/Panta-Morphe](https://github.com/nanbeimerco/Panta-Morphe) の中核機能とデザイン（Material 3 Expressive UI・Lucide アイコン・液体ガラス・公式アプリアイコン）を単独 Android `InputMethodService` として移植した日本語・英語キーボードです。
 
-## 主な機能（v3.4.0）
+## 主な機能（v3.5.0）
 
+- **Google Mozc OSS 辞書 + コスト駆動 Viterbi DP（変換精度の抜本改善）**
+  - 実運用の単語コスト値を持つ **Google Mozc OSS 辞書**（BSD-3-Clause / IPAdic・約 **8.5万語**＋活用語幹 **4,785件**、`assets/ja_dict.gz` 約 1.14 MB）を同梱
+  - `これ`/`それ`/`とても`/`いつも`/`なかでも`/`かわいい`/`やばい`/`スマホ`/`キーボード` などの日常語・話し言葉が最初から自然な候補順で変換されます
+  - 入力直後から下の候補欄を自動表示（1文字助詞の入力中は直前文節の候補を表示）。設定から「文節を選ぶまで隠す」へ切替可能
 - **Google 標準キーボード（Gboard）準拠のボタン配置**
   - **12キー（かな / 英フリ）**: 初期形状を「標準」（ストレート格子）に設定し、左右列（`元に戻す / ◀ / 記号 / あa1` と `⌫ / ▶ / 変換・空白 / 改行`）および比率を Gboard 準拠で統一（`⌫` はモノラインアイコン）
   - **QWERTY（`ABC` / `ロマ字`）**: 2段目中央寄せ9キー（`a..l`）、`Shift`/`⌫` 幅 `1.5`、下段 `?123 | , | 言語 | Space | . | 改行` の標準10ユニット配列
@@ -23,11 +27,6 @@
   - `a/A` キーは入力中タップで直前文字の大小切替、空欄タップまたは上フリックで `Shift` / `Caps Lock` 切替
   - 12キーの `あa1` / `a1あ` キーは `かな` → `英フリ` → `数字` の順に切替。メール・URL・パスワード欄では自動で `ABC`（QWERTY）モードへ切替
   - `iphone` → `iPhone`、`github` → `GitHub` などの固有名詞表記補正と英単語タイポ補正に対応
-- **高精度オフライン文節分割・漢字変換（Viterbi DP + SKK-JISYO.ML）**
-  - `SKK-JISYO.ML`（約 4.5 万語：名詞・複合語・カタカナ語・活用語幹、`assets/ja_dict.gz` 約 415 KB）を同梱
-  - 従来の貪欲最長一致を **Viterbi / DP 最小コスト文節分割 + 五段・一段・形容詞の活用展開** に刷新し、助詞の1文字で単語が途中でちぎれる問題を解消
-  - 入力中の未確定語・未知語はひらがなを維持し、カタカナは変換候補として選択可能
-  - 選択中文節の **1文字境界調整ボタン（`<` / `>`）**、分割ボタン、区切り線タップ結合に対応
 - **12キーの形を指に合わせる（Voronoi セル）**
   - 59回タップ＆フリック計測 / 12回タップ計測 / ドラッグ微調整・衝突回避・傾き/大きさスライダー・60手 Undo
 - **液体ガラス（Liquid Glass）**
@@ -50,5 +49,5 @@ python3 scripts/build_dict.py
 
 ## クレジット・ライセンス
 - 本プロジェクトは [nanbeimerco/Panta-Morphe](https://github.com/nanbeimerco/Panta-Morphe)（GPL-3.0）の `FitShape`・`FitLayouts`・`FitActivity`・`FitKeyboard`・`Glass`・`LucideIcon`・`Edge`・壁紙・アイコン資産を参考に移植しています。
-- 同梱辞書 `app/src/main/assets/ja_dict.gz` は [skk-dev/dict](https://github.com/skk-dev/dict) の `SKK-JISYO.ML`（GPL-2.0）からコンパイルしています。
+- 同梱辞書 `app/src/main/assets/ja_dict.gz` は [google/mozc](https://github.com/google/mozc) のオープンソース辞書（BSD-3-Clause、Copyright Google Inc.）および NAIST `IPAdic`（Copyright 2000-2003 Nara Institute of Science and Technology）からコンパイルしています。
 - Lucide Icons（ISC License）/ Liquid Glass shader reference（MIT License）。

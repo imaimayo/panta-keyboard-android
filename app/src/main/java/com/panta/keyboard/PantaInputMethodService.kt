@@ -1227,8 +1227,8 @@ class PantaInputMethodService : InputMethodService(), FitBoardView.KeyListener {
             }
         } else if (sel != null && sel in segments.indices) {
             val seg = segments[sel]
-            engine.getCandidates(seg.read, seg.alts).forEach { cand ->
-                addCandChip(cand, engine.isUserWord(seg.read, cand)) {
+            engine.getCandidates(seg.read, seg.alts).take(10).forEach { cand ->
+                addCandChip(cand, engine.isUserWord(seg.read, cand) || cand == seg.text) {
                     seg.text = cand
                     engine.recordChoice(seg.read, cand)
                     updateComposing()
@@ -1236,11 +1236,16 @@ class PantaInputMethodService : InputMethodService(), FitBoardView.KeyListener {
                 }
             }
         } else if (segments.isNotEmpty()) {
-            val last = segments.last()
-            engine.getCandidates(last.read, last.alts).forEach { cand ->
-                addCandChip(cand, engine.isUserWord(last.read, cand)) {
-                    last.text = cand
-                    engine.recordChoice(last.read, cand)
+            val targetIdx = if (segments.size >= 2 && segments.last().read.length == 1) {
+                segments.lastIndex - 1
+            } else {
+                segments.lastIndex
+            }
+            val target = segments[targetIdx]
+            engine.getCandidates(target.read, target.alts).take(10).forEach { cand ->
+                addCandChip(cand, engine.isUserWord(target.read, cand) || cand == target.text) {
+                    target.text = cand
+                    engine.recordChoice(target.read, cand)
                     updateComposing()
                     renderBars()
                 }

@@ -6,15 +6,18 @@ import java.io.InputStreamReader
 import java.util.zip.GZIPInputStream
 
 /**
- * Offline Japanese lexicon + Viterbi/DP minimum-cost clause segmenter + conjugation engine.
+ * Offline Japanese lexicon + cost-driven Viterbi/DP clause segmenter + conjugation engine.
  *
- * Uses a small high-priority core table available immediately at 0 ms, then asynchronously loads
- * the compiled SKK-JISYO.ML asset (`assets/ja_dict.gz`, GPL-2.0, ~45k entries) in the background.
+ * Uses a curated high-priority core table available immediately at 0 ms, then asynchronously loads
+ * the compiled Google Mozc OSS dictionary (`assets/ja_dict.gz`, BSD-3-Clause / IPAdic, ~85k
+ * cost-ranked readings + ~4.8k verb/adjective stems) on a background daemon thread.
  */
 object JapaneseLexicon {
-    private enum class Cat { BOS, USER, CORE, SKK_NOUN, VERB, ADJ, PARTICLE, AUX, UNKNOWN }
+    private enum class Cat { BOS, USER, CORE, NOUN, PROPER, SUFFIX, PREFIX, ADV, INTERJ, VERB, ADJ, PARTICLE, AUX, UNKNOWN }
 
-    private class VerbEntry(val tag: String, val cands: List<String>, val core: Boolean)
+    private class DictCand(val cost: Int, val cat: Char, val surface: String)
+
+    private class VerbEntry(val tag: String, val cost: Int, val candStem: String, val core: Boolean)
 
     private class Inflection(val suffix: String, val isTeForm: Boolean = false)
 
@@ -28,7 +31,7 @@ object JapaneseLexicon {
     )
 
     private class DictSnapshot(
-        val nouns: Map<String, List<String>>,
+        val nouns: Map<String, List<DictCand>>,
         val verbs: Map<String, List<VerbEntry>>,
         val maxNounLen: Int,
         val maxVerbStemLen: Int
@@ -46,13 +49,13 @@ object JapaneseLexicon {
         val appCtx = context.applicationContext
         Thread({
             try {
-                val nouns = HashMap<String, List<String>>(44000)
-                val verbs = HashMap<String, MutableList<VerbEntry>>(4500)
+                val nouns = HashMap<String, List<DictCand>>(90000)
+                val verbs = HashMap<String, MutableList<VerbEntry>>(5200)
                 var maxN = 1
                 var maxV = 1
                 appCtx.assets.open("ja_dict.gz").use { raw ->
                     GZIPInputStream(raw).use { gz ->
-                        BufferedReader(InputStreamReader(gz, Charsets.UTF_8), 32768).use { br ->
+                        BufferedReader(InputStreamReader(gz, Charsets.UTF_8), 65536).use { br ->
                             var line = br.readLine()
                             while (line != null) {
                                 val t1 = line.indexOf('\t')
@@ -62,9 +65,20 @@ object JapaneseLexicon {
                                             val t2 = line.indexOf('\t', t1 + 1)
                                             if (t2 > t1 + 1) {
                                                 val read = line.substring(t1 + 1, t2)
-                                                val cands = line.substring(t2 + 1).split('|')
-                                                if (read.isNotEmpty() && cands.isNotEmpty()) {
-                                                    nouns[read] = cands
+                                                val rawItems = line.substring(t2 + 1).split('|')
+                                                val parsed = ArrayList<DictCand>(rawItems.size)
+                                                for (it in rawItems) {
+                                                    val c1 = it.indexOf(':')
+                                                    val c2 = if (c1 > 0) it.indexOf(':', c1 + 1) else -1
+                                                    if (c1 > 0 && c2 > c1 + 1) {
+                                                        val cost = it.substring(0, c1).toIntOrNull() ?: 5000
+                                                        val cat = it[c1 + 1]
+                                                        val surf = it.substring(c2 + 1)
+                                                        if (surf.isNotEmpty()) parsed.add(DictCand(cost, cat, surf))
+                                                    }
+                                                }
+                                                if (read.isNotEmpty() && parsed.isNotEmpty()) {
+                                                    nouns[read] = parsed
                                                     if (read.length > maxN) maxN = read.length
                                                 }
                                             }
@@ -75,12 +89,17 @@ object JapaneseLexicon {
                                             if (t2 > t1 + 1 && t3 > t2 + 1) {
                                                 val stem = line.substring(t1 + 1, t2)
                                                 val tag = line.substring(t2 + 1, t3)
-                                                val cands = line.substring(t3 + 1).split('|')
-                                                if (stem.isNotEmpty() && cands.isNotEmpty()) {
-                                                    verbs.getOrPut(stem) { ArrayList(2) }
-                                                        .add(VerbEntry(tag, cands, false))
-                                                    if (stem.length > maxV) maxV = stem.length
+                                                val rawItems = line.substring(t3 + 1).split('|')
+                                                val list = verbs.getOrPut(stem) { ArrayList(3) }
+                                                for (it in rawItems) {
+                                                    val c1 = it.indexOf(':')
+                                                    if (c1 > 0) {
+                                                        val cost = it.substring(0, c1).toIntOrNull() ?: 4500
+                                                        val cstem = it.substring(c1 + 1)
+                                                        if (cstem.isNotEmpty()) list.add(VerbEntry(tag, cost, cstem, false))
+                                                    }
                                                 }
+                                                if (stem.length > maxV) maxV = stem.length
                                             }
                                         }
                                     }
@@ -90,9 +109,9 @@ object JapaneseLexicon {
                         }
                     }
                 }
-                loaded = DictSnapshot(nouns, verbs, maxN.coerceAtMost(20), maxV.coerceAtMost(12))
+                loaded = DictSnapshot(nouns, verbs, maxN.coerceAtMost(14), maxV.coerceAtMost(10))
             } catch (_: Exception) {
-                // Keep core built-in lexicon if asset fails to load
+                // Keep curated built-in lexicon if asset fails to load
             } finally {
                 loading = false
             }
@@ -102,13 +121,12 @@ object JapaneseLexicon {
         }
     }
 
-    // ---------- Curated high-priority everyday lexicon ----------
-
     private val PARTICLES_1 = setOf("は", "が", "を", "に", "で", "の", "と", "も", "へ", "や", "か", "ね", "よ", "わ", "さ", "な")
     private val PARTICLES_MULTI = setOf(
         "から", "まで", "より", "けど", "けれど", "けれども", "ので", "のに", "でも", "って",
         "には", "では", "とは", "にも", "とも", "への", "での", "との", "のは", "のが", "のを",
-        "からは", "までは", "だけ", "ばかり", "ながら", "など", "かも", "かな", "よね", "だよ", "だね"
+        "からは", "までは", "だけ", "ばかり", "ながら", "など", "かも", "かな", "よね", "だよ", "だね",
+        "ずつ", "くらい", "ぐらい"
     )
     private val VALID_PARTICLE_PAIRS = setOf(
         "には", "では", "とは", "にも", "でも", "とも", "への", "での", "との", "のが", "のは",
@@ -121,11 +139,13 @@ object JapaneseLexicon {
         "だった", "だろう", "だろうね", "たい", "たかった", "たくない", "て", "で", "た", "だ",
         "ている", "ていた", "ています", "ていました", "ていない", "ていません", "ておく", "てみる",
         "てくる", "ていく", "てください", "てる", "てた", "でいる", "でいた", "でます", "でください",
-        "こと", "もの", "よう", "そう", "らしい", "みたい", "かも", "すぎる", "やすい", "にくい"
+        "してほしい", "してください", "かもしれません", "かもしれない",
+        "こと", "もの", "よう", "そう", "らしい", "みたい", "すぎる", "やすい", "にくい"
     )
 
+    // Curated high-priority overrides (guaranteed instant at 0 ms & fix Mozc cost-0 quirks)
     val coreWords: Map<String, List<String>> = mapOf(
-        // Greetings & common phrases (modern defaults win over archaic SKK ordering)
+        // Greetings & common phrases
         "こんにちは" to listOf("こんにちは", "今日は"),
         "こんばんは" to listOf("こんばんは", "今晩は"),
         "おはよう" to listOf("おはよう", "お早う"),
@@ -151,7 +171,7 @@ object JapaneseLexicon {
         "やっぱり" to listOf("やっぱり"),
         "ちなみに" to listOf("ちなみに", "因みに"),
         "おねがい" to listOf("お願い"),
-        // Pronouns & people
+        // Pronouns, demonstratives & everyday kana-first words
         "わたし" to listOf("私", "わたし", "ワタシ"),
         "ぼく" to listOf("僕", "ぼく"),
         "おれ" to listOf("俺", "おれ"),
@@ -164,11 +184,31 @@ object JapaneseLexicon {
         "せんせい" to listOf("先生"),
         "かいしゃ" to listOf("会社"),
         "なまえ" to listOf("名前"),
+        "これ" to listOf("これ", "コレ", "之"),
+        "それ" to listOf("それ", "ソレ", "其れ"),
+        "あれ" to listOf("あれ", "アレ"),
+        "どれ" to listOf("どれ", "ドレ"),
+        "ここ" to listOf("ここ", "ココ", "此処"),
+        "そこ" to listOf("そこ", "ソコ", "其処"),
+        "あそこ" to listOf("あそこ"),
+        "どこ" to listOf("どこ", "何処"),
+        "いつ" to listOf("いつ", "何時"),
+        "なぜ" to listOf("なぜ", "何故"),
+        "どう" to listOf("どう"),
+        "そう" to listOf("そう"),
+        "はい" to listOf("はい", "ハイ"),
+        "いいえ" to listOf("いいえ"),
+        "とても" to listOf("とても"),
+        "いつも" to listOf("いつも", "何時も"),
+        "もっと" to listOf("もっと"),
+        "ずっと" to listOf("ずっと"),
+        "すごく" to listOf("すごく", "凄く"),
+        "なかでも" to listOf("中でも", "なかでも"),
         // Time & places
         "いま" to listOf("今", "いま"),
         "きょう" to listOf("今日", "きょう", "京"),
         "あした" to listOf("明日", "あした"),
-        "きのう" to listOf("昨日", "きのう"),
+        "きのう" to listOf("昨日", "機能", "きのう"),
         "あさって" to listOf("明後日"),
         "まいにち" to listOf("毎日"),
         "こんしゅう" to listOf("今週"),
@@ -190,7 +230,11 @@ object JapaneseLexicon {
         "にほん" to listOf("日本", "二本"),
         "にほんご" to listOf("日本語"),
         "えいご" to listOf("英語"),
-        // Everyday & modern katakana/tech nouns
+        // High-frequency everyday nouns (fixing Mozc slang/homophone quirks)
+        "ちゅう" to listOf("中", "注", "昼", "虫", "宙"),
+        "みち" to listOf("道", "未知", "路"),
+        "くに" to listOf("国", "邦"),
+        "ほん" to listOf("本", "ほん"),
         "てんき" to listOf("天気", "転機", "転記"),
         "あめ" to listOf("雨", "飴"),
         "はれ" to listOf("晴れ"),
@@ -198,7 +242,7 @@ object JapaneseLexicon {
         "ことば" to listOf("言葉"),
         "もじ" to listOf("文字"),
         "にゅうりょく" to listOf("入力"),
-        "へんかん" to listOf("変換"),
+        "へんかん" to listOf("変換", "返還"),
         "きーぼーど" to listOf("キーボード"),
         "ぶんせつ" to listOf("文節"),
         "ぶんしょう" to listOf("文章"),
@@ -227,7 +271,6 @@ object JapaneseLexicon {
         "みせ" to listOf("店"),
         "いえ" to listOf("家"),
         "へや" to listOf("部屋"),
-        "ほん" to listOf("本"),
         "ねこ" to listOf("猫"),
         "いぬ" to listOf("犬"),
         "ごはん" to listOf("ご飯", "ごはん"),
@@ -268,173 +311,80 @@ object JapaneseLexicon {
         "かいけつ" to listOf("解決"),
         "ていせい" to listOf("訂正"),
         "しゅうせい" to listOf("修正"),
+        "かいぜん" to listOf("改善"),
+        "いち" to listOf("位置", "一"),
         "うちまちがい" to listOf("打ち間違い"),
         "あるふぁべっと" to listOf("アルファベット"),
-        // Common fixed verb/adj forms
+        "かたかな" to listOf("カタカナ", "片仮名"),
+        "ひらがな" to listOf("ひらがな", "平仮名"),
+        "ふりっく" to listOf("フリック"),
+        "ぼたん" to listOf("ボタン"),
+        "たなか" to listOf("田中"),
+        "あと" to listOf("あと", "後", "跡"),
+        "よく" to listOf("よく", "良く"),
         "いい" to listOf("いい", "良い"),
         "よい" to listOf("良い", "よい"),
         "よかった" to listOf("よかった", "良かった"),
         "よくない" to listOf("よくない", "良くない"),
+        "おいしい" to listOf("美味しい", "おいしい"),
+        "おいしかった" to listOf("美味しかった", "おいしかった"),
+        "おいしくない" to listOf("美味しくない"),
+        "おいしく" to listOf("美味しく"),
+        "あたらしい" to listOf("新しい"),
+        "かわいい" to listOf("かわいい", "可愛い"),
+        "やばい" to listOf("やばい", "ヤバい", "ヤバイ"),
+        "まじ" to listOf("マジ", "まじ", "本気"),
         "できる" to listOf("できる", "出来る"),
         "できた" to listOf("できた", "出来た"),
         "できない" to listOf("できない", "出来ない"),
         "できます" to listOf("できます", "出来ます"),
-        "できますか" to listOf("できますか", "出来ますか"),
         "できること" to listOf("できること", "出来ること"),
         "する" to listOf("する"),
-        "した" to listOf("した"),
+        "した" to listOf("した", "下"),
         "して" to listOf("して"),
         "します" to listOf("します"),
         "しました" to listOf("しました"),
         "しない" to listOf("しない"),
         "しません" to listOf("しません"),
         "したい" to listOf("したい"),
-        "したかった" to listOf("したかった"),
         "しよう" to listOf("しよう"),
+        "です" to listOf("です"),
+        "でした" to listOf("でした"),
+        "ですね" to listOf("ですね"),
+        "ます" to listOf("ます"),
+        "ました" to listOf("ました"),
+        "いく" to listOf("行く", "いく"),
+        "いった" to listOf("行った", "言った"),
+        "いって" to listOf("行って", "言って"),
         "くる" to listOf("来る"),
         "きた" to listOf("来た"),
         "きて" to listOf("来て"),
         "きます" to listOf("来ます"),
         "きました" to listOf("来ました"),
-        "こない" to listOf("来ない"),
-        "きたい" to listOf("来たい"),
+        "かえる" to listOf("帰る", "変える", "替える", "換える"),
+        "ふる" to listOf("降る", "振る", "古"),
         "ある" to listOf("ある", "有る"),
-        "あった" to listOf("あった"),
-        "あります" to listOf("あります"),
-        "ありました" to listOf("ありました"),
         "いる" to listOf("いる", "居る"),
-        "いた" to listOf("いた"),
-        "います" to listOf("います"),
-        "いました" to listOf("いました"),
         "なる" to listOf("なる"),
-        "なった" to listOf("なった"),
-        "なって" to listOf("なって"),
-        "なります" to listOf("なります"),
-        "なりました" to listOf("なりました"),
-        "いって" to listOf("行って", "言って"),
-        "いった" to listOf("行った", "言った"),
-        "おいしい" to listOf("美味しい", "おいしい"),
-        "おいしかった" to listOf("美味しかった", "おいしかった"),
-        "おいしくない" to listOf("美味しくない"),
-        "おいしく" to listOf("美味しく"),
         "ところ" to listOf("ところ", "所"),
         "また" to listOf("また"),
         "まだ" to listOf("まだ"),
-        "もう" to listOf("もう"),
-        "よく" to listOf("よく", "良く"),
-        "たなか" to listOf("田中"),
-        "あと" to listOf("あと", "後", "跡"),
-        "かたかな" to listOf("カタカナ", "片仮名"),
-        "ひらがな" to listOf("ひらがな", "平仮名"),
-        "ふりっく" to listOf("フリック")
+        "もう" to listOf("もう")
     )
 
     private val coreVerbs: Map<String, List<VerbEntry>> = mapOf(
-        "たべ" to listOf(VerbEntry("I", listOf("食べ"), true)),
-        "み" to listOf(VerbEntry("I", listOf("見", "観", "視", "診"), true)),
-        "い" to listOf(VerbEntry("IK", listOf("行"), true), VerbEntry("I", listOf("居"), true)),
-        "き" to listOf(VerbEntry("k", listOf("聞", "聴", "効"), true), VerbEntry("I", listOf("着"), true)),
-        "ね" to listOf(VerbEntry("I", listOf("寝"), true)),
-        "で" to listOf(VerbEntry("I", listOf("出"), true)),
-        "でき" to listOf(VerbEntry("I", listOf("出来"), true)),
-        "おき" to listOf(VerbEntry("I", listOf("起"), true)),
-        "おり" to listOf(VerbEntry("I", listOf("降", "下"), true)),
-        "かり" to listOf(VerbEntry("I", listOf("借"), true)),
-        "たり" to listOf(VerbEntry("I", listOf("足"), true)),
-        "おち" to listOf(VerbEntry("I", listOf("落"), true)),
-        "おぼえ" to listOf(VerbEntry("I", listOf("覚"), true)),
-        "おしえ" to listOf(VerbEntry("I", listOf("教"), true)),
-        "こたえ" to listOf(VerbEntry("I", listOf("答"), true)),
-        "かんがえ" to listOf(VerbEntry("I", listOf("考"), true)),
-        "しらべ" to listOf(VerbEntry("I", listOf("調"), true)),
-        "ならべ" to listOf(VerbEntry("I", listOf("並"), true)),
-        "はじめ" to listOf(VerbEntry("I", listOf("始"), true)),
-        "わすれ" to listOf(VerbEntry("I", listOf("忘"), true)),
-        "あつめ" to listOf(VerbEntry("I", listOf("集"), true)),
-        "きめ" to listOf(VerbEntry("I", listOf("決"), true)),
-        "みせ" to listOf(VerbEntry("I", listOf("見"), true)),
-        "いれ" to listOf(VerbEntry("I", listOf("入"), true)),
-        "あけ" to listOf(VerbEntry("I", listOf("開"), true)),
-        "しめ" to listOf(VerbEntry("I", listOf("閉"), true)),
-        "つけ" to listOf(VerbEntry("I", listOf("付", "点"), true)),
-        "かけ" to listOf(VerbEntry("I", listOf("掛", "駆"), true)),
-        "あげ" to listOf(VerbEntry("I", listOf("上", "挙"), true)),
-        "くれ" to listOf(VerbEntry("I", listOf("呉"), true)),
-        "つたえ" to listOf(VerbEntry("I", listOf("伝え"), true)),
-        "かえ" to listOf(
-            VerbEntry("r", listOf("帰", "返", "還"), true),
-            VerbEntry("I", listOf("変", "替", "換", "代"), true),
-            VerbEntry("s", listOf("返", "帰"), true)
-        ),
-        "はし" to listOf(VerbEntry("r", listOf("走"), true)),
-        "の" to listOf(VerbEntry("r", listOf("乗", "載"), true), VerbEntry("m", listOf("飲", "呑"), true)),
-        "つく" to listOf(VerbEntry("r", listOf("作", "造", "創"), true)),
-        "わか" to listOf(VerbEntry("r", listOf("分", "解"), true)),
-        "おわ" to listOf(VerbEntry("r", listOf("終"), true)),
-        "はじま" to listOf(VerbEntry("r", listOf("始"), true)),
-        "と" to listOf(VerbEntry("r", listOf("撮", "取", "採"), true)),
-        "すわ" to listOf(VerbEntry("r", listOf("座"), true)),
-        "ねむ" to listOf(VerbEntry("r", listOf("眠"), true), VerbEntry("A", listOf("眠"), true)),
-        "か" to listOf(
-            VerbEntry("u", listOf("買", "飼"), true),
-            VerbEntry("k", listOf("書", "描"), true),
-            VerbEntry("s", listOf("貸"), true),
-            VerbEntry("t", listOf("勝"), true)
-        ),
-        "つか" to listOf(VerbEntry("u", listOf("使"), true)),
-        "あら" to listOf(VerbEntry("u", listOf("洗"), true)),
-        "わら" to listOf(VerbEntry("u", listOf("笑"), true)),
-        "あ" to listOf(VerbEntry("u", listOf("会", "合"), true), VerbEntry("r", listOf("有", "在"), true)),
-        "よ" to listOf(VerbEntry("m", listOf("読"), true), VerbEntry("b", listOf("呼"), true), VerbEntry("A", listOf("良"), true)),
-        "す" to listOf(VerbEntry("m", listOf("住", "済"), true), VerbEntry("k", listOf("好"), true)),
-        "やす" to listOf(VerbEntry("m", listOf("休"), true), VerbEntry("A", listOf("安"), true)),
-        "たの" to listOf(VerbEntry("m", listOf("頼"), true)),
-        "し" to listOf(VerbEntry("n", listOf("死"), true), VerbEntry("r", listOf("知"), true)),
-        "あそ" to listOf(VerbEntry("b", listOf("遊"), true)),
-        "えら" to listOf(VerbEntry("b", listOf("選"), true)),
-        "はな" to listOf(VerbEntry("s", listOf("話", "離"), true)),
-        "だ" to listOf(VerbEntry("s", listOf("出"), true)),
-        "なお" to listOf(VerbEntry("s", listOf("直", "治"), true)),
-        "さが" to listOf(VerbEntry("s", listOf("探", "捜"), true)),
-        "ま" to listOf(VerbEntry("t", listOf("待"), true)),
-        "も" to listOf(VerbEntry("t", listOf("持"), true)),
-        "た" to listOf(VerbEntry("t", listOf("立"), true)),
-        "う" to listOf(VerbEntry("t", listOf("打", "撃"), true)),
-        "およ" to listOf(VerbEntry("g", listOf("泳"), true)),
-        "あたらし" to listOf(VerbEntry("A", listOf("新し"), true)),
-        "たのし" to listOf(VerbEntry("A", listOf("楽し"), true)),
-        "うれし" to listOf(VerbEntry("A", listOf("嬉し"), true)),
-        "さむ" to listOf(VerbEntry("A", listOf("寒"), true)),
-        "あつ" to listOf(VerbEntry("A", listOf("暑", "熱"), true)),
-        "はや" to listOf(VerbEntry("A", listOf("早", "速"), true)),
-        "おそ" to listOf(VerbEntry("A", listOf("遅"), true)),
-        "おおき" to listOf(VerbEntry("A", listOf("大き"), true)),
-        "ちいさ" to listOf(VerbEntry("A", listOf("小さ"), true)),
-        "たか" to listOf(VerbEntry("A", listOf("高"), true)),
-        "すご" to listOf(VerbEntry("A", listOf("凄"), true)),
-        "むずかし" to listOf(VerbEntry("A", listOf("難し"), true)),
-        "やさし" to listOf(VerbEntry("A", listOf("優し", "易し"), true)),
-        "おも" to listOf(VerbEntry("A", listOf("重"), true), VerbEntry("u", listOf("思"), true)),
-        "かる" to listOf(VerbEntry("A", listOf("軽"), true)),
-        "なが" to listOf(VerbEntry("A", listOf("長"), true)),
-        "みじか" to listOf(VerbEntry("A", listOf("短"), true)),
-        "あかる" to listOf(VerbEntry("A", listOf("明"), true)),
-        "くら" to listOf(VerbEntry("A", listOf("暗"), true)),
-        "ひろ" to listOf(VerbEntry("A", listOf("広"), true)),
-        "せま" to listOf(VerbEntry("A", listOf("狭"), true)),
-        "つよ" to listOf(VerbEntry("A", listOf("強"), true)),
-        "よわ" to listOf(VerbEntry("A", listOf("弱"), true)),
-        "いそがし" to listOf(VerbEntry("A", listOf("忙し"), true)),
-        "ほし" to listOf(VerbEntry("A", listOf("欲し"), true)),
-        "いた" to listOf(VerbEntry("A", listOf("痛"), true)),
-        "わる" to listOf(VerbEntry("A", listOf("悪"), true)),
-        "しろ" to listOf(VerbEntry("A", listOf("白"), true)),
-        "くろ" to listOf(VerbEntry("A", listOf("黒"), true)),
-        "あか" to listOf(VerbEntry("A", listOf("赤"), true)),
-        "あお" to listOf(VerbEntry("A", listOf("青"), true)),
-        "ちか" to listOf(VerbEntry("A", listOf("近"), true)),
-        "とお" to listOf(VerbEntry("A", listOf("遠"), true)),
-        "ふる" to listOf(VerbEntry("A", listOf("古"), true))
+        "たべ" to listOf(VerbEntry("I", 1200, "食べ", true)),
+        "み" to listOf(VerbEntry("I", 1200, "見", true)),
+        "い" to listOf(VerbEntry("IK", 900, "行", true)),
+        "き" to listOf(VerbEntry("k", 1300, "聞", true)),
+        "かえ" to listOf(VerbEntry("r", 1600, "帰", true), VerbEntry("I", 1900, "変え", true)),
+        "はし" to listOf(VerbEntry("r", 1700, "走", true)),
+        "の" to listOf(VerbEntry("r", 1600, "乗", true), VerbEntry("m", 1600, "飲", true)),
+        "か" to listOf(VerbEntry("u", 1400, "買", true), VerbEntry("k", 1400, "書", true)),
+        "よ" to listOf(VerbEntry("m", 1500, "読", true)),
+        "あそ" to listOf(VerbEntry("b", 1800, "遊", true)),
+        "おいし" to listOf(VerbEntry("A", 1200, "美味し", true)),
+        "あたらし" to listOf(VerbEntry("A", 950, "新し", true))
     )
 
     private val INFLECTIONS: Map<String, List<Inflection>> = buildInflections()
@@ -466,7 +416,7 @@ object JapaneseLexicon {
         return mapOf(
             "I" to ichidan,
             "A" to adj,
-            "IK" to godan("か", "き", "く", "け", "こ", "って", "った"), // 行く irregular
+            "IK" to godan("か", "き", "く", "け", "こ", "って", "った"),
             "k" to godan("か", "き", "く", "け", "こ", "いて", "いた"),
             "g" to godan("が", "ぎ", "ぐ", "げ", "ご", "いで", "いだ"),
             "s" to godan("さ", "し", "す", "せ", "そ", "して", "した"),
@@ -475,9 +425,7 @@ object JapaneseLexicon {
             "b" to godan("ば", "び", "ぶ", "べ", "ぼ", "んで", "んだ"),
             "m" to godan("ま", "み", "む", "め", "も", "んで", "んだ"),
             "r" to godan("ら", "り", "る", "れ", "ろ", "って", "った"),
-            "u" to godan("わ", "い", "う", "え", "お", "って", "った"),
-            "z" to listOf("じる", "じた", "じて", "じない", "じます", "じました", "ずる", "じた", "じて", "ずれば")
-                .sortedByDescending { it.length }.map { Inflection(it) }
+            "u" to godan("わ", "い", "う", "え", "お", "って", "った")
         )
     }
 
@@ -489,7 +437,7 @@ object JapaneseLexicon {
         lookupInflectedCandidates(reading, true).forEach { if (it !in out) out.add(it) }
         val snap = loaded
         if (snap != null) {
-            snap.nouns[reading]?.forEach { if (it !in out) out.add(it) }
+            snap.nouns[reading]?.forEach { if (it.surface !in out) out.add(it.surface) }
             lookupInflectedCandidates(reading, false).forEach { if (it !in out) out.add(it) }
         }
         return out
@@ -508,21 +456,15 @@ object JapaneseLexicon {
             for (e in entries) {
                 val infls = INFLECTIONS[e.tag] ?: continue
                 if (infls.any { it.suffix == rest }) {
-                    for (c in e.cands) {
-                        val surface = combineStemAndSuffix(c, rest)
-                        if (surface !in out) out.add(surface)
-                    }
+                    val surface = e.candStem + rest
+                    if (surface !in out) out.add(surface)
                 }
             }
         }
         return out
     }
 
-    private fun combineStemAndSuffix(candStem: String, suffix: String): String {
-        return candStem + suffix
-    }
-
-    // ---------- Viterbi / DP Minimum-Cost Segmentation ----------
+    // ---------- Cost-Driven Viterbi / DP Segmentation ----------
 
     fun segment(
         kana: String,
@@ -532,45 +474,49 @@ object JapaneseLexicon {
         if (kana.isEmpty()) return mutableListOf()
         val n = kana.length
         val snap = loaded
-        val maxLen = (snap?.maxNounLen ?: 16).coerceAtMost(n)
-        val maxVerbStem = (snap?.maxVerbStemLen ?: 8).coerceAtMost(n)
+        val maxLen = (snap?.maxNounLen ?: 14).coerceAtMost(n)
+        val maxVerbStem = (snap?.maxVerbStemLen ?: 10).coerceAtMost(n)
+        val segPen = 3800
 
-        // Build outgoing edges for each start position
-        val edgesAt = Array(n) { ArrayList<Edge>(8) }
+        val edgesAt = Array(n) { ArrayList<Edge>(10) }
         for (i in 0 until n) {
             val remain = n - i
-            // 1. User words (strongest priority)
+            // 1. User words (highest priority)
             for ((read, word) in userWords) {
                 if (read.isNotEmpty() && read.length <= remain && kana.startsWith(read, i)) {
-                    edgesAt[i].add(Edge(i, i + read.length, read, word, Cat.USER, 80 - read.length * 160))
+                    edgesAt[i].add(Edge(i, i + read.length, read, word, Cat.USER, segPen - 1200 - read.length * 360))
                 }
             }
-            // 2. Core words & multi-char particles & auxiliaries
+            // 2. Core words, particles, auxiliaries, and Mozc cost-ranked entries
             val hi = remain.coerceAtMost(maxLen)
             for (len in 1..hi) {
                 val sub = kana.substring(i, i + len)
                 coreWords[sub]?.let { list ->
-                    val cost = if (len == 1) 620 else (260 - len * 190)
+                    val cost = segPen - 200 - len * 300
                     edgesAt[i].add(Edge(i, i + len, sub, topCandidateFn(sub).ifEmpty { list.first() }, Cat.CORE, cost))
                 }
                 if (len == 1 && sub in PARTICLES_1) {
-                    edgesAt[i].add(Edge(i, i + 1, sub, sub, Cat.PARTICLE, 160))
+                    edgesAt[i].add(Edge(i, i + 1, sub, sub, Cat.PARTICLE, segPen + 950))
                 } else if (len >= 2 && sub in PARTICLES_MULTI) {
-                    edgesAt[i].add(Edge(i, i + len, sub, sub, Cat.PARTICLE, 140 - len * 90))
+                    edgesAt[i].add(Edge(i, i + len, sub, sub, Cat.PARTICLE, segPen + 700 - len * 240))
                 }
-                if (len >= 1 && sub in AUXILIARIES) {
-                    edgesAt[i].add(Edge(i, i + len, sub, sub, Cat.AUX, 160 - len * 115))
+                if (sub in AUXILIARIES) {
+                    edgesAt[i].add(Edge(i, i + len, sub, sub, Cat.AUX, segPen + 50 - len * 280))
                 }
-                // 3. SKK nouns/compounds/katakana
                 if (snap != null) {
-                    snap.nouns[sub]?.let { list ->
-                        val cost = if (len == 1) 1120 else (780 - len * 155)
-                        edgesAt[i].add(Edge(i, i + len, sub, topCandidateFn(sub).ifEmpty { list.first() }, Cat.SKK_NOUN, cost))
+                    snap.nouns[sub]?.firstOrNull()?.let { c0 ->
+                        val cat = mapCat(c0.cat)
+                        var extra = 0
+                        if (len == 1 && cat != Cat.PARTICLE && cat != Cat.AUX) extra += 1900
+                        else if (cat == Cat.PROPER) extra += 1200
+                        else if (cat == Cat.VERB && len <= 2) extra += 1400
+                        else if (cat == Cat.SUFFIX && len == 1) extra += 1600
+                        edgesAt[i].add(Edge(i, i + len, sub, c0.surface, cat, segPen + c0.cost + extra - len * 240))
                     }
                 }
             }
 
-            // 4. Conjugated verbs & adjectives (core + SKK okuri-ari)
+            // 3. Conjugated verbs & adjectives (core + Mozc-derived stems with real costs)
             val vHi = (remain - 1).coerceAtMost(maxVerbStem)
             if (vHi >= 1) {
                 for (stemLen in 1..vHi) {
@@ -586,28 +532,25 @@ object JapaneseLexicon {
                             val end = tailStart + infl.suffix.length
                             if (end <= n && kana.startsWith(infl.suffix, tailStart)) {
                                 val read = kana.substring(i, end)
-                                val surface = combineStemAndSuffix(e.cands.first(), infl.suffix)
+                                val surface = e.candStem + infl.suffix
                                 val cat = if (e.tag == "A") Cat.ADJ else Cat.VERB
-                                val base = if (e.core) 300 else 580
-                                // Favor cohesive full inflections and longer verb stems (e.g. かえ+る=帰る over か+える=買える)
-                                val cost = base - read.length * 210 - stemLen * 95
+                                val cost = segPen + e.cost - read.length * 280 - (if (e.core) 200 else 0)
                                 edgesAt[i].add(Edge(i, end, read, surface, cat, cost))
-                                break // longest matching inflection per stem/tag
+                                break
                             }
                         }
                     }
                 }
             }
 
-            // 5. Contiguous UNKNOWN chunk fallback (prefer grouping unknown kana together instead of shattering)
+            // 4. Contiguous UNKNOWN chunk fallback (always kept in original hiragana)
             val uHi = remain.coerceAtMost(10)
             for (len in 1..uHi) {
                 val sub = kana.substring(i, i + len)
-                edgesAt[i].add(Edge(i, i + len, sub, sub, Cat.UNKNOWN, 980 + len * 220))
+                edgesAt[i].add(Edge(i, i + len, sub, sub, Cat.UNKNOWN, segPen + 7800 + len * 1600))
             }
         }
 
-        // DP state: best cost arriving at position `pos` with previous category `cat`
         val cats = Cat.values()
         val numCats = cats.size
         val INF = 1_000_000_000
@@ -625,8 +568,7 @@ object JapaneseLexicon {
                 val pCat = cats[pc]
                 for (edge in edgesAt[i]) {
                     val ec = edge.cat.ordinal
-                    val trans = transitionCost(pCat, edge, kana)
-                    val total = curCost + edge.cost + trans
+                    val total = curCost + edge.cost + transitionCost(pCat, edge, kana)
                     if (total < dp[edge.end][ec]) {
                         dp[edge.end][ec] = total
                         prevPos[edge.end][ec] = i
@@ -637,7 +579,6 @@ object JapaneseLexicon {
             }
         }
 
-        // Backtrack minimum-cost path
         var bestC = 0
         var bestScore = INF
         for (c in 0 until numCats) {
@@ -652,6 +593,7 @@ object JapaneseLexicon {
         var catIdx = bestC
         while (pos > 0 && prevEdge[pos][catIdx] != null) {
             val e = prevEdge[pos][catIdx]!!
+            // Never run katakana/dict fallback on UNKNOWN edges; keep original hiragana!
             val chosen = if (e.cat == Cat.USER || e.cat == Cat.PARTICLE || e.cat == Cat.AUX || e.cat == Cat.VERB || e.cat == Cat.ADJ || e.cat == Cat.UNKNOWN) {
                 e.surface
             } else {
@@ -665,7 +607,7 @@ object JapaneseLexicon {
         }
         rawSegs.reverse()
 
-        // Post-pass: merge consecutive unknown kana fragments if DP still left any adjacent
+        // Merge any adjacent unknown hiragana fragments cleanly
         val merged = mutableListOf<Segment>()
         for (seg in rawSegs) {
             val isUnk = seg.text == seg.read &&
@@ -689,35 +631,44 @@ object JapaneseLexicon {
         return merged
     }
 
+    private fun mapCat(ch: Char): Cat = when (ch) {
+        'P' -> Cat.PARTICLE
+        'X' -> Cat.AUX
+        'D' -> Cat.ADV
+        'V' -> Cat.VERB
+        'A' -> Cat.ADJ
+        'E' -> Cat.PROPER
+        'S' -> Cat.SUFFIX
+        'F' -> Cat.PREFIX
+        'I' -> Cat.INTERJ
+        else -> Cat.NOUN
+    }
+
     private fun transitionCost(prev: Cat, next: Edge, full: String): Int {
         var bonus = 0
         when (next.cat) {
             Cat.PARTICLE -> {
                 if (next.reading.length == 1) {
-                    // Prevent 1-char particles from shattering the start of a word (はしる, とけい, ねこ)
-                    if (prev == Cat.BOS || prev == Cat.UNKNOWN) bonus += 820
+                    if (prev == Cat.BOS || prev == Cat.UNKNOWN) bonus += 2800
                     else if (prev == Cat.PARTICLE) {
                         val pChar = if (next.start > 0) full.substring(next.start - 1, next.end) else ""
-                        if (pChar !in VALID_PARTICLE_PAIRS) bonus += 620
-                    } else if (prev == Cat.CORE || prev == Cat.SKK_NOUN || prev == Cat.AUX) {
-                        bonus -= 190
-                    } else if (prev == Cat.VERB || prev == Cat.ADJ) {
-                        // Only sentence-final/conjunctive particles naturally attach after verbs/adjs
-                        if (next.reading !in setOf("か", "ね", "よ", "わ", "と", "の", "が", "に", "で", "を", "は", "も")) {
-                            bonus += 420
-                        }
+                        if (pChar !in VALID_PARTICLE_PAIRS) bonus += 2200
+                    } else if (prev == Cat.CORE || prev == Cat.NOUN || prev == Cat.PROPER || prev == Cat.SUFFIX || prev == Cat.AUX) {
+                        bonus -= 900
                     }
                 }
             }
             Cat.AUX -> {
-                if (prev == Cat.BOS || prev == Cat.UNKNOWN) bonus += 580
+                if (prev == Cat.BOS || prev == Cat.UNKNOWN) bonus += 2600
             }
             Cat.UNKNOWN -> {
-                // Penalize starting a new unknown fragment so adjacent unknowns merge cleanly
-                if (prev == Cat.UNKNOWN) bonus += 460
+                if (prev == Cat.UNKNOWN) bonus += 2200
             }
-            Cat.SKK_NOUN -> {
-                if (next.reading.length == 1 && prev == Cat.UNKNOWN) bonus += 380
+            Cat.SUFFIX -> {
+                if (prev == Cat.BOS) bonus += 1600
+            }
+            Cat.PREFIX -> {
+                if (next.end == full.length) bonus += 2400
             }
             else -> {}
         }
@@ -741,21 +692,15 @@ object JapaneseLexicon {
         'ぷ' to 'ふ', 'ぺ' to 'へ', 'ぽ' to 'ほ', 'っ' to 'つ', 'ゃ' to 'や', 'ゅ' to 'ゆ', 'ょ' to 'よ'
     )
 
-    /**
-     * Suggests a single-typo correction for a kana string (12-key flick direction slip,
-     * dakuten/handakuten omission, or small-kana slip) using the high-priority core lexicon.
-     */
     fun suggestKanaTypo(kana: String): String? {
         if (kana.length < 3 || kana in coreWords || loaded?.nouns?.containsKey(kana) == true) return null
         val n = kana.length
         for (i in 0 until n) {
             val ch = kana[i]
-            // 1. Dakuten / handakuten / small-kana slip
             DAKUTEN_EQUIV[ch]?.let { alt ->
                 val cand = kana.substring(0, i) + alt + kana.substring(i + 1)
                 if (cand in coreWords) return cand
             }
-            // 2. Same 12-key row flick slip
             val group = FLICK_GROUPS.firstOrNull { ch in it }
             if (group != null) {
                 for (alt in group) {

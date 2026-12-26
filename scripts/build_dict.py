@@ -1,150 +1,160 @@
 #!/usr/bin/env python3
-"""Compile SKK-JISYO.ML (GPL-2.0, skk-dev/dict) into a compact UTF-8 gzipped asset for Panta Keyboard.
+"""Compile Google Mozc OSS dictionary (BSD-3-Clause / IPAdic) into a compact UTF-8 gzipped asset
+with real trained word costs and POS-derived verb/adjective stems for Panta Keyboard.
 
-Format (one entry per line, UTF-8, gzipped):
-  N\t<reading>\t<cand1>|<cand2>|...          (okuri-nasi: nouns, compounds, adverbs, katakana)
-  V\t<stem>\t<tag>\t<cand1>|<cand2>|...      (okuri-ari: verbs/adjectives; tag is SKK okuri char,
-                                              or 'I' for ichidan verb, 'A' for i-adjective)
+Output format (UTF-8, gzipped, one entry per line):
+  N\t<reading>\t<cost>:<cat>:<surface>|...   (sorted lowest cost first, max 6 surfaces)
+  V\t<stem>\t<tag>\t<cost>:<cand_stem>|...   (tag: I/A/IK/k/g/s/t/n/b/m/r/u)
+
+Category codes:
+  N = noun/other   P = particle   X = auxiliary   D = adverb
+  V = verb         A = adjective  I = interj      E = proper noun
+  S = suffix       F = prefix
 """
 
+import glob
 import gzip
 import os
 import re
 import sys
+import tempfile
 import urllib.request
 
-SKK_URL = "https://raw.githubusercontent.com/skk-dev/dict/master/SKK-JISYO.ML"
+MOZC_BASE = "https://raw.githubusercontent.com/google/mozc/master/src/data/dictionary_oss"
 OUT_PATH = os.path.join(os.path.dirname(os.path.dirname(__file__)), "app", "src", "main", "assets", "ja_dict.gz")
 
-E_I_ROWS = set("いきしちにひみりぎじぢびぴえけせてねへめれげぜでべぺ")
-OKURI_DROP = set("aiueokgsztdnhbpmrwyj")
 HIRAGANA_RE = re.compile(r"^[ぁ-んー]+$")
+GODAN_END = {"う": "u", "く": "k", "ぐ": "g", "す": "s", "つ": "t", "ぬ": "n", "ぶ": "b", "む": "m", "る": "r"}
+MAX_COST = 5700
+MAX_PROPER_COST = 4300
+MAX_SINGLE_NOUN_COST = 3600
 
 
-def clean_candidates(raw_cands: str, limit: int = 8) -> list[str]:
-    out = []
-    seen = set()
-    for part in raw_cands.strip().strip("/").split("/"):
-        if not part:
-            continue
-        # Strip SKK annotation (;...)
-        cand = part.split(";", 1)[0].strip()
-        if not cand:
-            continue
-        # Skip Lisp expressions and numeric templates
-        if cand.startswith("(") or "#" in cand:
-            continue
-        # Skip weird control/ascii-only duplicates
-        if cand not in seen:
-            seen.add(cand)
-            out.append(cand)
-            if len(out) >= limit:
-                break
-    return out
-
-
-def classify_okuri_tag(stem: str, tag: str, cands: list[str]) -> str:
-    if not stem or not cands:
-        return tag
-    first = cands[0]
-    if tag == "r":
-        # Ichidan verbs in SKK store the trailing vowel-row kana inside the candidate (e.g. たべr -> 食べ)
-        if stem[-1] in E_I_ROWS and first.endswith(stem[-1]):
-            return "I"
-        return "r"
-    if tag == "i":
-        # i-adjective: most 'i' entries are i-adjectives unless candidate ends with い (which is godan-wa stem or rare)
-        if not first.endswith("い"):
-            return "A"
-    if tag == "w":
-        return "u"
-    return tag
+def ensure_sources(src_dir: str) -> str:
+    if os.path.exists(os.path.join(src_dir, "id.def")) and os.path.exists(os.path.join(src_dir, "dictionary00.txt")):
+        return src_dir
+    tmp = tempfile.mkdtemp(prefix="mozc_src_")
+    print(f"Downloading Mozc OSS dictionary into {tmp} ...")
+    urllib.request.urlretrieve(f"{MOZC_BASE}/id.def", os.path.join(tmp, "id.def"))
+    for i in range(10):
+        name = f"dictionary{i:02d}.txt"
+        urllib.request.urlretrieve(f"{MOZC_BASE}/{name}", os.path.join(tmp, name))
+    return tmp
 
 
 def main() -> None:
-    src = sys.argv[1] if len(sys.argv) > 1 else None
-    if src and os.path.exists(src):
-        data = open(src, "rb").read()
-    else:
-        print(f"Downloading {SKK_URL} ...")
-        data = urllib.request.urlopen(SKK_URL, timeout=30).read()
+    src_arg = sys.argv[1] if len(sys.argv) > 1 else "/tmp/mozc_dict"
+    src_dir = ensure_sources(src_arg)
 
-    text = data.decode("euc_jp", errors="replace")
-    in_oa = False
-    in_on = False
+    pos: dict[str, str] = {}
+    with open(os.path.join(src_dir, "id.def"), encoding="utf-8") as f:
+        for line in f:
+            sp = line.strip().split(" ", 1)
+            if len(sp) == 2:
+                pos[sp[0]] = sp[1]
 
-    n_map: dict[str, list[str]] = {}
-    v_map: dict[tuple[str, str], list[str]] = {}
+    verbs: dict[tuple[str, str], dict[str, int]] = {}
+    nouns: dict[str, dict[str, tuple[int, str]]] = {}
 
-    for line in text.splitlines():
-        if "okuri-ari entries" in line:
-            in_oa, in_on = True, False
-            continue
-        if "okuri-nasi entries" in line:
-            in_oa, in_on = False, True
-            continue
-        if not line or line.startswith(";") or " /" not in line:
-            continue
-
-        key, raw_val = line.split(" /", 1)
-        if in_on:
-            # Skip prefix/suffix markers '>' '<' for clean segmentation
-            if not HIRAGANA_RE.match(key):
-                continue
-            cands = clean_candidates(raw_val, limit=8)
-            if not cands:
-                continue
-            # Keep single-char okuri-nasi entries only if they have real kanji/katakana (avoid noisy single kana)
-            if len(key) == 1:
-                cands = [c for c in cands if c != key]
-                if not cands:
+    for path in sorted(glob.glob(os.path.join(src_dir, "dictionary*.txt"))):
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                sp = line.rstrip("\n").split("\t")
+                if len(sp) < 5:
                     continue
-            n_map.setdefault(key, [])
-            for c in cands:
-                if c not in n_map[key] and len(n_map[key]) < 8:
-                    n_map[key].append(c)
-        elif in_oa:
-            if len(key) < 2 or key[-1] not in OKURI_DROP:
-                continue
-            stem, raw_tag = key[:-1], key[-1]
-            if not HIRAGANA_RE.match(stem):
-                continue
-            if raw_tag not in {"k", "g", "s", "t", "n", "b", "m", "r", "u", "w", "i", "z"}:
-                continue
-            cands = clean_candidates(raw_val, limit=6)
-            if not cands:
-                continue
-            tag = classify_okuri_tag(stem, raw_tag, cands)
-            vkey = (stem, tag)
-            v_map.setdefault(vkey, [])
-            if raw_tag == "w":
-                # Keep 'u' candidates ahead of 'w' candidates (e.g. かu=買 before かw=変/代)
-                for c in cands:
-                    if c not in v_map[vkey] and len(v_map[vkey]) < 6:
-                        v_map[vkey].append(c)
-            else:
-                merged = list(cands)
-                for c in v_map[vkey]:
-                    if c not in merged and len(merged) < 6:
-                        merged.append(c)
-                v_map[vkey] = merged[:6]
+                r, lid, rid, cost_s, surf = sp[0], sp[1], sp[2], sp[3], sp[4]
+                cost = int(cost_s)
+                if cost > MAX_COST or not HIRAGANA_RE.match(r) or len(r) > 14:
+                    continue
+                # Skip noisy entries containing delimiter chars used by our asset format
+                if "|" in surf or "\t" in surf or ":" in surf:
+                    continue
+
+                pinfo = pos.get(lid, "")
+                pr = pinfo.split(",")
+                major = pr[0]
+                sub = pr[1] if len(pr) > 1 else ""
+                rinfo = pos.get(rid, "").split(",")
+
+                # Skip fused noun+particle junk phrases (e.g. アイアンと)
+                if major == "名詞" and rinfo[0] in ("助詞", "助動詞") and cost > 4300:
+                    continue
+                if major == "名詞" and sub == "固有名詞" and cost > MAX_PROPER_COST:
+                    continue
+
+                # Extract conjugated verb & i-adjective stems from base form (基本形)
+                if major == "動詞" and sub == "自立" and len(r) >= 2 and len(surf) >= 2 and "基本形" in pinfo and lid == rid:
+                    if "一段" in pinfo and r.endswith("る") and surf.endswith("る"):
+                        stem, tag, cstem = r[:-1], "I", surf[:-1]
+                        d = verbs.setdefault((stem, tag), {})
+                        if cstem not in d or cost < d[cstem]:
+                            d[cstem] = cost
+                    elif "五段" in pinfo and r[-1] in GODAN_END and surf[-1] == r[-1]:
+                        stem, tag, cstem = r[:-1], GODAN_END[r[-1]], surf[:-1]
+                        if stem == "い" and surf == "行く":
+                            tag = "IK"
+                        d = verbs.setdefault((stem, tag), {})
+                        if cstem not in d or cost < d[cstem]:
+                            d[cstem] = cost
+                elif major == "形容詞" and sub == "自立" and len(r) >= 2 and len(surf) >= 2 and "基本形" in pinfo and r.endswith("い") and surf.endswith("い"):
+                    stem, tag, cstem = r[:-1], "A", surf[:-1]
+                    d = verbs.setdefault((stem, tag), {})
+                    if cstem not in d or cost < d[cstem]:
+                        d[cstem] = cost
+
+                # Skip noisy single-char entries
+                if len(r) == 1 and major not in ("名詞", "助詞", "助動詞", "動詞", "形容詞"):
+                    continue
+                if len(r) == 1 and major == "名詞" and cost > MAX_SINGLE_NOUN_COST:
+                    continue
+
+                if major == "助詞":
+                    cat = "P"
+                elif major == "助動詞":
+                    cat = "X"
+                elif major == "副詞":
+                    cat = "D"
+                elif major == "動詞":
+                    cat = "V"
+                elif major == "形容詞":
+                    cat = "A"
+                elif major == "名詞" and sub == "固有名詞":
+                    cat = "E"
+                elif major == "名詞" and sub in ("接尾", "非自立"):
+                    cat = "S"
+                elif major == "感動詞":
+                    cat = "I"
+                elif major == "接頭詞":
+                    cat = "F"
+                else:
+                    cat = "N"
+
+                d = nouns.setdefault(r, {})
+                prev = d.get(surf)
+                if prev is None or cost < prev[0]:
+                    d[surf] = (cost, cat)
+
+    lines_out: list[str] = []
+    for r in sorted(nouns):
+        items = sorted(nouns[r].items(), key=lambda x: x[1][0])[:6]
+        encoded = "|".join(f"{c}:{t}:{s}" for s, (c, t) in items)
+        lines_out.append(f"N\t{r}\t{encoded}")
+
+    for (stem, tag) in sorted(verbs):
+        items = sorted(verbs[(stem, tag)].items(), key=lambda x: x[1])[:4]
+        encoded = "|".join(f"{c}:{s}" for s, c in items)
+        lines_out.append(f"V\t{stem}\t{tag}\t{encoded}")
 
     os.makedirs(os.path.dirname(OUT_PATH), exist_ok=True)
-    lines_out = []
-    for reading in sorted(n_map):
-        lines_out.append(f"N\t{reading}\t{'|'.join(n_map[reading])}")
-    for (stem, tag) in sorted(v_map):
-        lines_out.append(f"V\t{stem}\t{tag}\t{'|'.join(v_map[(stem, tag)])}")
-
     payload = ("\n".join(lines_out) + "\n").encode("utf-8")
     with gzip.open(OUT_PATH, "wb", compresslevel=9) as f:
         f.write(payload)
 
     gz_size = os.path.getsize(OUT_PATH)
     print(f"Wrote {OUT_PATH}")
-    print(f"  N entries (nouns/compounds): {len(n_map)}")
-    print(f"  V entries (verbs/adjs):      {len(v_map)}")
-    print(f"  Raw UTF-8: {len(payload) / 1024:.1f} KB, Gzip: {gz_size / 1024:.1f} KB")
+    print(f"  N readings: {len(nouns)}")
+    print(f"  V stems:    {len(verbs)}")
+    print(f"  Raw UTF-8:  {len(payload) / 1024:.1f} KB, Gzip: {gz_size / 1024:.1f} KB")
 
 
 if __name__ == "__main__":
