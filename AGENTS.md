@@ -21,6 +21,7 @@
   - `FitBoardView` key `9` (`FitShape.SMALL`) in kana mode MUST route tap (`-100` cycle), left (`-103` dakuten), up (`-104` small kana), right (`-105` handakuten), and ignore down — never fall through to `FitShape.ROWS[9]` literals (`小`/`゛`/`゜`/`　`).
   - Alphabet input defaults to `EN_12` (12-key English flick) for email/URL/password fields (`onStartInputView`) and the `ROMAJI` language switch key; `EN` (QWERTY) remains accessible via `ABC`.
   - In `stripCard`, keep `shrinkBtn` (`<`), `extendBtn` (`>`), `splitBtn`, and `aiBtn` in fixed slots while composing (`View.INVISIBLE` / `alpha = 0.28f` when unavailable — never `View.GONE` per segment).
+  - When composing without an explicit segment selection, default candidate display to the **front** segment (`segments[0]`, subtly tinted in `bunsetsuRow`), and tapping a candidate chip for index `0` commits that segment immediately and advances to the next segment (`commitFrontSegment`).
   - `EN_12` key `9` (`a/A`) toggles the last character's case while composing (or Shift when empty), and flick UP toggles Shift/Caps anytime.
 - **Continuous On-Device Learning (`HabitLearner.kt`)**:
   - Stores clamped additive offsets (`dx/dy` ±10 units, `da` ±22°) in `panta_habits` without mutating the user's saved `FitLayouts` shape.

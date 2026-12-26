@@ -94,6 +94,9 @@ class PantaInputMethodService : InputMethodService(), FitBoardView.KeyListener {
     private var ghostHits = emptyList<GhostSuggestion>()
     private var showGhostList = false
     private var lastCommitted = ""
+    private var lastCommittedLen = 0
+    private var lastCommittedSegRead = ""
+    private var lastCandRead = ""
 
     private var undoSnap: UndoSnapshot? = null
     private var pendingTypoPair: Pair<String, String>? = null
@@ -197,6 +200,8 @@ class PantaInputMethodService : InputMethodService(), FitBoardView.KeyListener {
 
         if (!restarting) {
             clearComposingState()
+            lastCommittedSegRead = ""
+            lastCandRead = ""
             shiftState = ShiftState.OFF
             mode = when {
                 cls == InputType.TYPE_CLASS_NUMBER || cls == InputType.TYPE_CLASS_PHONE -> KbMode.NUM
@@ -555,9 +560,11 @@ class PantaInputMethodService : InputMethodService(), FitBoardView.KeyListener {
             return
         }
         if (rawKana.isEmpty() && rawEnglish.isEmpty() && lastCommitted.isNotEmpty()) {
-            currentInputConnection?.deleteSurroundingText(lastCommitted.length, 0)
+            val delLen = if (lastCommittedLen > 0) lastCommittedLen else lastCommitted.length
+            currentInputConnection?.deleteSurroundingText(delLen, 0)
             rawKana = lastCommitted
             lastCommitted = ""
+            lastCommittedLen = 0
             updateSegments(scheduleAi = false)
             return
         }
@@ -980,20 +987,70 @@ class PantaInputMethodService : InputMethodService(), FitBoardView.KeyListener {
                 }
                 if (rawEnglish.isEmpty()) {
                     segments.forEach { engine.recordChoice(it.read, it.text) }
+                    if (lastCommittedSegRead.isNotEmpty() && segments.isNotEmpty()) {
+                        HabitLearner.recordPhrase(this, engine.learningEnabled, lastCommittedSegRead, segments.first().read)
+                    }
                     for (i in 0 until segments.size - 1) {
                         HabitLearner.recordPhrase(this, engine.learningEnabled, segments[i].read, segments[i + 1].read)
                     }
                     lastCommitted = rawKana
+                    lastCommittedLen = text.length
+                    lastCommittedSegRead = segments.lastOrNull()?.read.orEmpty()
                 } else {
                     lastCommitted = ""
+                    lastCommittedLen = 0
+                    lastCommittedSegRead = ""
                 }
                 HabitLearner.flush(this)
             } else {
                 lastCommitted = ""
+                lastCommittedLen = 0
+                lastCommittedSegRead = ""
             }
             currentInputConnection?.commitText(text, 1)
         }
         clearComposingState()
+        renderBars()
+    }
+
+    /** Commits the front segment immediately and advances composing/candidates to the next clause. */
+    private fun commitFrontSegment(chosen: String) {
+        if (segments.isEmpty()) return
+        val seg = segments.removeAt(0)
+        cancelTimersAndAi()
+        if (!isPasswordField) {
+            HabitLearner.confirmPending(this)
+            engine.recordChoice(seg.read, chosen)
+            if (lastCommittedSegRead.isNotEmpty()) {
+                HabitLearner.recordPhrase(this, engine.learningEnabled, lastCommittedSegRead, seg.read)
+            }
+            lastCommittedSegRead = seg.read
+            lastCommitted = seg.read
+            lastCommittedLen = chosen.length
+            HabitLearner.flush(this)
+        } else {
+            lastCommittedSegRead = ""
+            lastCommitted = ""
+            lastCommittedLen = 0
+        }
+        rawKana = if (rawKana.startsWith(seg.read)) {
+            rawKana.substring(seg.read.length)
+        } else {
+            segments.joinToString("") { it.read }
+        }
+        currentInputConnection?.commitText(chosen, 1)
+        ghostHits = emptyList()
+        showGhostList = false
+        undoSnap = null
+        pendingTypoPair = null
+        if (::regPanel.isInitialized) regPanel.visibility = View.GONE
+        if (::typoBar.isInitialized) typoBar.visibility = View.GONE
+        if (segments.isEmpty() && romajiBuf.isEmpty()) {
+            clearComposingState()
+        } else {
+            selectedIdx = if (selectedIdx != null && segments.isNotEmpty()) 0 else null
+            updateComposing()
+        }
         renderBars()
     }
 
@@ -1122,13 +1179,19 @@ class PantaInputMethodService : InputMethodService(), FitBoardView.KeyListener {
         } else {
             segments.forEachIndexed { idx, seg ->
                 val isSel = selectedIdx == idx
+                val isFrontFocus = selectedIdx == null && idx == 0 && !showGhostList
                 val chip = M3Views.text(
                     this, seg.text, 15.5f,
                     if (isSel) (if (glassOn) Color.WHITE else c.onPrimaryContainer) else textInk
                 ).apply {
                     typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
                     setPadding(dp(9f), dp(5f), dp(9f), dp(5f))
-                    if (isSel) background = roundBg(accent, 12f)
+                    if (isSel) {
+                        background = roundBg(accent, 12f)
+                    } else if (isFrontFocus) {
+                        val softAccent = Color.argb(60, Color.red(accent), Color.green(accent), Color.blue(accent))
+                        background = roundBg(softAccent, 12f)
+                    }
                     setOnClickListener {
                         selectedIdx = if (isSel) null else idx
                         showGhostList = false
@@ -1253,31 +1316,27 @@ class PantaInputMethodService : InputMethodService(), FitBoardView.KeyListener {
             ghostHits.forEach { item ->
                 addCandChip(item.full, false) { acceptGhost(item, true) }
             }
-        } else if (sel != null && sel in segments.indices) {
-            val seg = segments[sel]
-            engine.getCandidates(seg.read, seg.alts).take(10).forEach { cand ->
-                addCandChip(cand, engine.isUserWord(seg.read, cand) || cand == seg.text) {
-                    seg.text = cand
-                    engine.recordChoice(seg.read, cand)
-                    updateComposing()
-                    renderBars()
-                }
-            }
         } else if (segments.isNotEmpty()) {
-            val targetIdx = if (segments.size >= 2 && segments.last().read.length == 1) {
-                segments.lastIndex - 1
-            } else {
-                segments.lastIndex
-            }
+            val targetIdx = if (sel != null && sel in segments.indices) sel else 0
             val target = segments[targetIdx]
+            if (lastCandRead != target.read) {
+                lastCandRead = target.read
+                candidateWrap.scrollTo(0, 0)
+            }
             engine.getCandidates(target.read, target.alts).take(10).forEach { cand ->
                 addCandChip(cand, engine.isUserWord(target.read, cand) || cand == target.text) {
-                    target.text = cand
-                    engine.recordChoice(target.read, cand)
-                    updateComposing()
-                    renderBars()
+                    if (targetIdx == 0) {
+                        commitFrontSegment(cand)
+                    } else {
+                        target.text = cand
+                        engine.recordChoice(target.read, cand)
+                        updateComposing()
+                        renderBars()
+                    }
                 }
             }
+        } else {
+            lastCandRead = ""
         }
     }
 

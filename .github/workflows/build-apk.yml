@@ -32,18 +32,18 @@ jobs:
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: PantaKeyboard-v3.5.2
-          path: app/build/outputs/apk/debug/PantaKeyboard-v3.5.2-debug.apk
+          name: PantaKeyboard-v3.5.3
+          path: app/build/outputs/apk/debug/PantaKeyboard-v3.5.3-debug.apk
 
-      - name: Upload APK to Release v3.5.2
+      - name: Upload APK to Release v3.5.3
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          cp app/build/outputs/apk/debug/PantaKeyboard-v3.5.2-debug.apk PantaKeyboard-v3.5.2.apk
-          if gh release view v3.5.2 >/dev/null 2>&1; then
-            gh release upload v3.5.2 PantaKeyboard-v3.5.2.apk --clobber
+          cp app/build/outputs/apk/debug/PantaKeyboard-v3.5.3-debug.apk PantaKeyboard-v3.5.3.apk
+          if gh release view v3.5.3 >/dev/null 2>&1; then
+            gh release upload v3.5.3 PantaKeyboard-v3.5.3.apk --clobber
           else
-            gh release create v3.5.2 PantaKeyboard-v3.5.2.apk \
-              --title "Panta Keyboard v3.5.2" \
-              --notes "12キー「゛゜小」キーのフリック時に「小」「゛」「゜」や全角空白がそのまま入力されるバグを修正（左=濁点・上=小文字・右=半濁点に変換）/ 変換辞書を PBD1 バイナリ形式（約12.7万読み・17.2万候補＋活用語幹4,670件）へ刷新し、品詞・活用形フィルタと単体ランキング最適化により漢字変換精度を大幅に改善（太陽・空・海・山・花・星・雪・写真・カレー・晩ごはん等も1位変換）/ 辞書ロードをフラット配列＋ゼロアロケーション二分探索化し、応答性を劇的に高速化（ロード完了時の即時再変換・FitBoardView 描画オブジェクトキャッシュも追加）"
+            gh release create v3.5.3 PantaKeyboard-v3.5.3.apk \
+              --title "Panta Keyboard v3.5.3" \
+              --notes "入力した先頭（前）の文節から順に変換候補を表示し、候補タップで1文節ずつ確定して次の文節へ自動送出できるよう改善（未選択時も先頭文節を控えめにハイライト表示・確定後は候補欄を先頭へ自動スクロール）"
           fi
