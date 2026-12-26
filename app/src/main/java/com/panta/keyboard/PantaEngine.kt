@@ -178,6 +178,12 @@ class PantaEngine(context: Context) {
     fun isShapeEnabled(): Boolean = prefs.getBoolean("shape_enabled", true)
     fun setShapeEnabled(enabled: Boolean) = prefs.edit().putBoolean("shape_enabled", enabled).apply()
 
+    fun isGhostEnabled(): Boolean = prefs.getBoolean("ghost_enabled", true)
+    fun setGhostEnabled(enabled: Boolean) = prefs.edit().putBoolean("ghost_enabled", enabled).apply()
+
+    fun isTypoAutoFixEnabled(): Boolean = prefs.getBoolean("typo_autofix_enabled", true)
+    fun setTypoAutoFixEnabled(enabled: Boolean) = prefs.edit().putBoolean("typo_autofix_enabled", enabled).apply()
+
     fun addUserWord(word: String, reading: String) {
         userWords.removeAll { it.word == word && it.reading == reading }
         userWords.add(0, UserWord(word, reading))

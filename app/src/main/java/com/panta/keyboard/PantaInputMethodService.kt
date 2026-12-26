@@ -48,7 +48,7 @@ class PantaInputMethodService : InputMethodService() {
     private var lastTypoPrevRom = ""
 
     private val ghostRunnable = Runnable {
-        if (selectedIdx == null && rawKana.isNotEmpty()) {
+        if (engine.isGhostEnabled() && selectedIdx == null && rawKana.isNotEmpty()) {
             ghostHits = engine.findGhosts(rawKana)
             showGhostList = false
             renderBars()
@@ -56,7 +56,9 @@ class PantaInputMethodService : InputMethodService() {
     }
 
     private val typoRunnable = Runnable {
-        checkTypoCorrection()
+        if (engine.isTypoAutoFixEnabled()) {
+            checkTypoCorrection()
+        }
     }
 
     override fun onCreate() {
