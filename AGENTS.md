@@ -6,6 +6,7 @@
   - `JapaneseLexicon.kt` loads `app/src/main/assets/ja_dict.gz` (compiled from `SKK-JISYO.ML`, GPL-2.0, via `scripts/build_dict.py`).
   - Core everyday nouns, modern katakana, greetings, and high-frequency verbs/adjectives take priority over raw SKK ordering.
   - Uses Viterbi/DP minimum-cost segmentation with category transition penalties so single-char particles (`は/が/を/に/で/の/と/も/へ/や/か`) never shatter unknown words or word starts.
+  - Keep `Cat.UNKNOWN` segments in original hiragana during DP backtracking and never emit auto-generated katakana ahead of hiragana (otherwise mid-typed words turn into katakana while typing).
   - Never revert to greedy left-to-right longest-prefix matching.
 - **Gemini AI Integration (`GeminiStore.kt`, `GeminiClient.kt`)**:
   - Default model: `gemini-3.5-flash-lite` (selectable presets + custom model ID).
@@ -14,8 +15,9 @@
   - Always guard against stale in-flight responses via generation counter + input snapshot match.
   - Always skip Gemini, learning, and auto-correction on password/PIN fields (`EditorInfo.inputType`).
 - **Input Modes**:
-  - `KANA_12` (Voronoi 12-key `FitBoardView`), `ROMAJI` (QWERTY romaji-to-kana), `EN` (direct English alphabet with Shift/double-tap Caps Lock), `NUM` (numbers + URL/email symbols), `EMOJI` (symbols).
-  - `FitBoardView` key `15` (`あa1`) switches directly to `EN` (`ABC`) so users can immediately type lowercase/uppercase English letters.
+  - `KANA_12` (Voronoi 12-key `FitBoardView`), `EN_12` (Voronoi 12-key English alphabet flick reusing user's calibrated key positions & flick angles, `FitShape.EN_ROWS`), `ROMAJI` (QWERTY romaji-to-kana), `EN` (direct QWERTY English alphabet with Shift/double-tap Caps Lock), `NUM` (numbers + URL/email symbols), `EMOJI` (symbols).
+  - `FitBoardView` key `15` (`あa1` / `a1あ`) cycles `KANA_12` → `EN_12` → `NUM`.
+  - `EN_12` key `9` (`a/A`) toggles the last character's case while composing (or Shift when empty), and flick UP toggles Shift/Caps anytime.
 - **UI & Icons**:
   - No emojis in UI chrome (`LucideIcon.java` 24x24 2px monoline icons, round cap/join, `2..22` safe zone).
   - Follow Material 3 Expressive components in `M3Views.java` and `Palette.java`.

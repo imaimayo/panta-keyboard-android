@@ -32,18 +32,18 @@ jobs:
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: PantaKeyboard-v3.1.0
-          path: app/build/outputs/apk/debug/PantaKeyboard-v3.1.0-debug.apk
+          name: PantaKeyboard-v3.2.0
+          path: app/build/outputs/apk/debug/PantaKeyboard-v3.2.0-debug.apk
 
-      - name: Upload APK to Release v3.1.0
+      - name: Upload APK to Release v3.2.0
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          cp app/build/outputs/apk/debug/PantaKeyboard-v3.1.0-debug.apk PantaKeyboard-v3.1.0.apk
-          if gh release view v3.1.0 >/dev/null 2>&1; then
-            gh release upload v3.1.0 PantaKeyboard-v3.1.0.apk --clobber
+          cp app/build/outputs/apk/debug/PantaKeyboard-v3.2.0-debug.apk PantaKeyboard-v3.2.0.apk
+          if gh release view v3.2.0 >/dev/null 2>&1; then
+            gh release upload v3.2.0 PantaKeyboard-v3.2.0.apk --clobber
           else
-            gh release create v3.1.0 PantaKeyboard-v3.1.0.apk \
-              --title "Panta Keyboard v3.1.0" \
-              --notes "Gemini 3.5 Flash-Lite 打ち間違い訂正・文脈かな漢字変換（Android Keystore 暗号化APIキー保存・接続テスト・ワンタップ戻す）/ 英語アルファベット直接入力モード（ABC・Shift/Caps Lock・メール/パスワード自動切替）/ SKK-JISYO.ML 4.5万語＋Viterbi DP 文節分割＋1文字境界調整"
+            gh release create v3.2.0 PantaKeyboard-v3.2.0.apk \
+              --title "Panta Keyboard v3.2.0" \
+              --notes "12キー英語アルファベット フリック入力（EN_12：自分の指のVoronoi形状・フリック癖そのまま対応、a/A大小変換＆Shift/Caps対応）/ 入力中の未確定語・未知語が自動でカタカナ化されていた不具合を修正（ひらがなデフォルト＋候補でカタカナ表示）"
           fi

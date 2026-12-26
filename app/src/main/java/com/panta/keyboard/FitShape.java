@@ -22,6 +22,9 @@ final class FitShape {
     /** What each key types: a tap, then a flick to the left, up, to the right, down (Gboard's). */
     static final String[] ROWS = {"あいうえお", "かきくけこ", "さしすせそ", "たちつてと", "なにぬねの", "はひふへほ",
         "まみむめも", "や（ゆ）よ", "らりるれろ", "　゛小゜", "わをんー〜", "、。？！…"};
+    /** English 12-key flick layout: tap, left, up, right, down (Gboard JP style). */
+    static final String[] EN_ROWS = {"@#/_&", "abc", "def", "ghi", "jkl", "mno",
+        "pqrs", "tuv", "wxyz", "　　大", "'-:\"_", ".,?!…"};
 
     static final class Key {
         float x, y, t;          // the box's middle and its tilt (degrees)
@@ -489,6 +492,11 @@ final class FitShape {
     /** The character a step types. */
     static String letter(int key, int dir) {
         return ROWS[key].substring(dir + 1, dir + 2);
+    }
+
+    static String enLetter(int key, int dir, boolean upper) {
+        String s = EN_ROWS[key].substring(dir + 1, dir + 2);
+        return upper ? s.toUpperCase(java.util.Locale.ROOT) : s;
     }
 
     /** Why [t] is not what step [n] asks for; null when it is. */

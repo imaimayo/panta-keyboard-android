@@ -322,7 +322,11 @@ object JapaneseLexicon {
         "まだ" to listOf("まだ"),
         "もう" to listOf("もう"),
         "よく" to listOf("よく", "良く"),
-        "たなか" to listOf("田中")
+        "たなか" to listOf("田中"),
+        "あと" to listOf("あと", "後", "跡"),
+        "かたかな" to listOf("カタカナ", "片仮名"),
+        "ひらがな" to listOf("ひらがな", "平仮名"),
+        "ふりっく" to listOf("フリック")
     )
 
     private val coreVerbs: Map<String, List<VerbEntry>> = mapOf(
@@ -488,10 +492,6 @@ object JapaneseLexicon {
             snap.nouns[reading]?.forEach { if (it !in out) out.add(it) }
             lookupInflectedCandidates(reading, false).forEach { if (it !in out) out.add(it) }
         }
-        val kata = hiraganaToKatakana(reading)
-        if (kata != reading && kata.isNotEmpty() && kata !in out && reading.length >= 2) {
-            out.add(kata)
-        }
         return out
     }
 
@@ -652,7 +652,7 @@ object JapaneseLexicon {
         var catIdx = bestC
         while (pos > 0 && prevEdge[pos][catIdx] != null) {
             val e = prevEdge[pos][catIdx]!!
-            val chosen = if (e.cat == Cat.USER || e.cat == Cat.PARTICLE || e.cat == Cat.AUX || e.cat == Cat.VERB || e.cat == Cat.ADJ) {
+            val chosen = if (e.cat == Cat.USER || e.cat == Cat.PARTICLE || e.cat == Cat.AUX || e.cat == Cat.VERB || e.cat == Cat.ADJ || e.cat == Cat.UNKNOWN) {
                 e.surface
             } else {
                 topCandidateFn(e.reading).ifEmpty { e.surface }

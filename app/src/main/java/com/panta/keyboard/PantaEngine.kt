@@ -227,6 +227,10 @@ class PantaEngine(context: Context) {
             canonicalEnglish[reading.lowercase()]?.let { if (it !in out) out.add(0, it) }
         }
         if (reading !in out) out.add(reading)
+        if (reading.length >= 2) {
+            val kata = JapaneseLexicon.hiraganaToKatakana(reading)
+            if (kata != reading && kata.isNotEmpty() && kata !in out) out.add(kata)
+        }
         return out
     }
 

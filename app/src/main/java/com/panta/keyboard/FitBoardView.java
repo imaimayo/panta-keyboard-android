@@ -30,6 +30,7 @@ import java.util.Map;
 final class FitBoardView extends View {
     interface KeyListener {
         void onKanaText(String ch);
+        void onEnglishFlickText(String ch);
         void onSpecialKey(int keyIndex);
         void onFlickPreview(boolean show, float screenX, float screenY, int keyIndex, int activeDir);
         void onBackspaceTick();
@@ -57,6 +58,8 @@ final class FitBoardView extends View {
     private KeyListener keyListener;
     private Palette palette;
     private boolean fitOn;
+    private boolean englishMode;
+    private int shiftLevel; // 0 = off, 1 = once, 2 = caps
     private float unit = 1f;
     private float height = FitShape.H;
     private float ownHeight = 0f;
@@ -112,6 +115,13 @@ final class FitBoardView extends View {
 
     void setPalette(Palette p) {
         palette = p;
+        invalidate();
+    }
+
+    void setEnglishMode(boolean english, int shift) {
+        if (englishMode == english && shiftLevel == shift) return;
+        englishMode = english;
+        shiftLevel = shift;
         invalidate();
     }
 
@@ -402,23 +412,30 @@ final class FitBoardView extends View {
 
     private int keyFillColor(int idx, boolean pressed) {
         boolean isAccent = (idx == 19);
+        boolean isCapsKey = englishMode && FitBridge.host() == null && idx == FitShape.SMALL && shiftLevel > 0;
         boolean isFn = idx >= FitShape.KANA;
-        if (isAccent) {
+        if (isAccent || (isCapsKey && shiftLevel == 2)) {
             int base = GlassStore.INSTANCE.isEnabled(getContext())
                 ? GlassStore.INSTANCE.readLook(getContext()).getAccent()
                 : palette.primaryContainer;
+            if (isCapsKey && !GlassStore.INSTANCE.isEnabled(getContext())) base = palette.primary;
             return pressed ? Palette.mix(base, palette.onSurface, 0.14f) : base;
+        }
+        if (isCapsKey) {
+            return pressed ? Palette.mix(palette.primaryContainer, palette.primary, 0.2f) : palette.primaryContainer;
         }
         int base = isFn ? palette.surfaceHighest : palette.surface;
         return pressed ? Palette.mix(base, palette.primary, 0.18f) : base;
     }
 
     private int keyLabelColor(int idx) {
+        boolean isCapsKey = englishMode && FitBridge.host() == null && idx == FitShape.SMALL && shiftLevel > 0;
         if (GlassStore.INSTANCE.isEnabled(getContext())) {
-            if (idx == 19) return 0xFFFFFFFF;
+            if (idx == 19 || (isCapsKey && shiftLevel == 2)) return 0xFFFFFFFF;
             return GlassStore.INSTANCE.inkColor(getContext());
         }
         if (idx == 19) return palette.onPrimaryContainer;
+        if (isCapsKey) return shiftLevel == 2 ? palette.onPrimary : palette.onPrimaryContainer;
         return palette.onSurface;
     }
 
@@ -597,24 +614,36 @@ final class FitBoardView extends View {
             textPaint.setTextSize(dp(18f));
             canvas.drawText("⌫", 0f, -(textPaint.ascent() + textPaint.descent()) / 2f, textPaint);
         } else if (i >= FitShape.KANA) {
+            boolean useEn = englishMode && FitBridge.host() == null;
             String label = OTHERS[i - FitShape.KANA];
+            if (useEn && i == 15) label = "a1あ";
+            else if (useEn && i == 18) label = "空白";
             textPaint.setColor(color);
             textPaint.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
             textPaint.setTextSize(dp(label.length() <= 2 ? 15f : 12.5f));
             canvas.drawText(label, 0f, -(textPaint.ascent() + textPaint.descent()) / 2f, textPaint);
         } else {
-            String mainChar = i == FitShape.SMALL ? "゛゜" : FitShape.ROWS[i].substring(0, 1);
+            boolean useEn = englishMode && FitBridge.host() == null;
+            String row = useEn ? FitShape.EN_ROWS[i] : FitShape.ROWS[i];
+            boolean upper = useEn && shiftLevel > 0;
+            String mainChar;
+            if (i == FitShape.SMALL) {
+                mainChar = useEn ? (shiftLevel == 2 ? "CAPS" : shiftLevel == 1 ? "A/a" : "a/A") : "゛゜";
+            } else {
+                String rawFirst = row.substring(0, 1);
+                mainChar = upper ? rawFirst.toUpperCase(java.util.Locale.ROOT) : rawFirst;
+            }
             textPaint.setColor(color);
             textPaint.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
-            textPaint.setTextSize(dp(i == FitShape.SMALL ? 15.5f : 22f));
+            textPaint.setTextSize(dp(i == FitShape.SMALL ? (useEn && shiftLevel == 2 ? 12.5f : 15.5f) : 22f));
             boolean showSub = availH > dp(42f) && i != FitShape.SMALL;
             float dy = showSub ? -dp(3f) : 0f;
             canvas.drawText(mainChar, 0f, dy - (textPaint.ascent() + textPaint.descent()) / 2f, textPaint);
             if (showSub) {
-                String row = FitShape.ROWS[i];
-                String sub = row.substring(1).replace("　", "");
+                String subRaw = row.substring(1).replace("　", "");
+                String sub = upper ? subRaw.toUpperCase(java.util.Locale.ROOT) : subRaw;
                 subPaint.setColor(subColor);
-                subPaint.setTextSize(dp(9f));
+                subPaint.setTextSize(dp(useEn ? 10f : 9f));
                 canvas.drawText(sub, 0f, dp(15f), subPaint);
             }
         }
@@ -724,15 +753,29 @@ final class FitBoardView extends View {
                 if (a != MotionEvent.ACTION_CANCEL) {
                     if (f.key < FitShape.KANA) {
                         keyListener.onFlickPreview(false, 0f, 0f, f.key, -1);
-                        if (f.dir + 1 < FitShape.ROWS[f.key].length()) {
-                            String ch = FitShape.letter(f.key, f.dir);
-                            if (f.key == FitShape.SMALL && f.dir == -1) {
-                                keyListener.onSpecialKey(-100); // dakuten/small cycle
+                        if (englishMode) {
+                            if (f.key == FitShape.SMALL) {
+                                if (f.dir == -1) {
+                                    keyListener.onSpecialKey(-101); // toggle last char case, or Shift if empty
+                                } else if (f.dir == FitShape.UP) {
+                                    keyListener.onSpecialKey(-102); // toggle Shift / Caps Lock
+                                }
+                            } else if (f.dir + 1 < FitShape.EN_ROWS[f.key].length()) {
+                                keyListener.onEnglishFlickText(FitShape.enLetter(f.key, f.dir, shiftLevel > 0));
                             } else {
-                                keyListener.onKanaText(ch);
+                                keyListener.onEnglishFlickText(FitShape.enLetter(f.key, -1, shiftLevel > 0));
                             }
                         } else {
-                            keyListener.onKanaText(FitShape.letter(f.key, -1));
+                            if (f.dir + 1 < FitShape.ROWS[f.key].length()) {
+                                String ch = FitShape.letter(f.key, f.dir);
+                                if (f.key == FitShape.SMALL && f.dir == -1) {
+                                    keyListener.onSpecialKey(-100); // dakuten/small cycle
+                                } else {
+                                    keyListener.onKanaText(ch);
+                                }
+                            } else {
+                                keyListener.onKanaText(FitShape.letter(f.key, -1));
+                            }
                         }
                     } else if (f.key != 16) {
                         keyListener.onSpecialKey(f.key);

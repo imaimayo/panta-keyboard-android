@@ -40,7 +40,7 @@ import kotlin.math.roundToInt
  *          数字/記号 (NUM), 記号 (EMOJI)
  */
 class PantaInputMethodService : InputMethodService(), FitBoardView.KeyListener {
-    private enum class KbMode { KANA_12, ROMAJI, EN, NUM, EMOJI }
+    private enum class KbMode { KANA_12, EN_12, ROMAJI, EN, NUM, EMOJI }
     private enum class ShiftState { OFF, ONCE, CAPS }
 
     private data class UndoSnapshot(
@@ -415,11 +415,18 @@ class PantaInputMethodService : InputMethodService(), FitBoardView.KeyListener {
         rootFrame.invalidate()
     }
 
+    private fun shiftLevel(): Int = when (shiftState) {
+        ShiftState.OFF -> 0
+        ShiftState.ONCE -> 1
+        ShiftState.CAPS -> 2
+    }
+
     private fun showBoardMode() {
         if (!::fitBoard.isInitialized) return
-        if (mode == KbMode.KANA_12) {
+        if (mode == KbMode.KANA_12 || mode == KbMode.EN_12) {
             fitBoard.visibility = View.VISIBLE
             altBoard.visibility = View.GONE
+            fitBoard.setEnglishMode(mode == KbMode.EN_12, shiftLevel())
         } else {
             fitBoard.visibility = View.GONE
             altBoard.visibility = View.VISIBLE
@@ -429,12 +436,15 @@ class PantaInputMethodService : InputMethodService(), FitBoardView.KeyListener {
 
     private fun switchMode(target: KbMode) {
         if (target == mode) return
-        if (rawEnglish.isNotEmpty() && target != KbMode.EN) commitAll()
-        if ((rawKana.isNotEmpty() || romajiBuf.isNotEmpty()) && (target == KbMode.EN || target == KbMode.NUM)) commitAll()
+        val targetEn = target == KbMode.EN_12 || target == KbMode.EN
+        val curEn = mode == KbMode.EN_12 || mode == KbMode.EN
+        if (rawEnglish.isNotEmpty() && !targetEn) commitAll()
+        if ((rawKana.isNotEmpty() || romajiBuf.isNotEmpty()) && (targetEn || target == KbMode.NUM)) commitAll()
         mode = target
-        if (!isDirectEnglishField && (target == KbMode.KANA_12 || target == KbMode.ROMAJI || target == KbMode.EN)) {
+        if (!isDirectEnglishField && (target == KbMode.KANA_12 || target == KbMode.EN_12 || target == KbMode.ROMAJI || target == KbMode.EN)) {
             lastNormalMode = target
         }
+        if (curEn && !targetEn) shiftState = ShiftState.OFF
         showBoardMode()
         renderBars()
     }
@@ -457,13 +467,23 @@ class PantaInputMethodService : InputMethodService(), FitBoardView.KeyListener {
         updateSegments(scheduleAi = true)
     }
 
+    override fun onEnglishFlickText(ch: String) {
+        appendEnglish(ch)
+    }
+
     override fun onSpecialKey(keyIndex: Int) {
         when (keyIndex) {
             -100 -> applyDakuten()
+            -101 -> toggleEnglishLastCharOrShift()
+            -102 -> handleShiftTap()
             12 -> performUndo()
             13 -> moveCursorOrFocus(-1)
             14 -> switchMode(KbMode.EMOJI)
-            15 -> switchMode(KbMode.EN) // "あa1" jumps directly to real English alphabet input
+            15 -> {
+                // "あa1" cycles かな (12-key) -> 英フリ (12-key English) -> 数字 (NUM)
+                if (mode == KbMode.KANA_12) switchMode(KbMode.EN_12)
+                else switchMode(KbMode.NUM)
+            }
             17 -> moveCursorOrFocus(1)
             18 -> handleConvertOrSpace()
             19 -> handleEnter()
@@ -482,7 +502,7 @@ class PantaInputMethodService : InputMethodService(), FitBoardView.KeyListener {
             return
         }
         val bv = flickView ?: FlickBubbleView(this).also { flickView = it }
-        bv.update(keyIndex, activeDir, c, GlassStore.isEnabled(this))
+        bv.update(keyIndex, activeDir, c, GlassStore.isEnabled(this), mode == KbMode.EN_12, shiftState != ShiftState.OFF)
         val size = dp(124f)
         val px = (screenX - size / 2f).roundToInt()
         val py = (screenY - size * 0.72f).roundToInt()
@@ -611,14 +631,36 @@ class PantaInputMethodService : InputMethodService(), FitBoardView.KeyListener {
         }
     }
 
+    private fun refreshShiftUi() {
+        if (mode == KbMode.EN_12 && ::fitBoard.isInitialized) {
+            fitBoard.setEnglishMode(true, shiftLevel())
+        } else {
+            renderAltBoard()
+        }
+    }
+
+    private fun toggleEnglishLastCharOrShift() {
+        if (rawEnglish.isNotEmpty()) {
+            val last = rawEnglish.last()
+            if (last in 'a'..'z' || last in 'A'..'Z') {
+                val flipped = if (last.isLowerCase()) last.uppercaseChar() else last.lowercaseChar()
+                rawEnglish = rawEnglish.dropLast(1) + flipped
+                updateComposing()
+                renderBars()
+                return
+            }
+        }
+        handleShiftTap()
+    }
+
     private fun appendEnglish(rawKey: String) {
         hideTypoBar()
         val ch = if (shiftState == ShiftState.OFF) rawKey else rawKey.uppercase()
         if (shiftState == ShiftState.ONCE) {
             shiftState = ShiftState.OFF
-            renderAltBoard()
+            refreshShiftUi()
         }
-        val isWordChar = rawKey.length == 1 && (rawKey[0] in 'a'..'z' || rawKey[0] == '\'')
+        val isWordChar = rawKey.length == 1 && (rawKey[0].lowercaseChar() in 'a'..'z' || rawKey[0] == '\'')
         if (isDirectEnglishField || !isWordChar) {
             if (rawEnglish.isNotEmpty()) {
                 val fixed = if (!isPasswordField) engine.canonicalizeEnglish(rawEnglish) else rawEnglish
@@ -643,7 +685,7 @@ class PantaInputMethodService : InputMethodService(), FitBoardView.KeyListener {
             val out = ch.uppercase()
             if (shiftState == ShiftState.ONCE) {
                 shiftState = ShiftState.OFF
-                renderAltBoard()
+                refreshShiftUi()
             }
             currentInputConnection?.commitText(out, 1)
             return
@@ -668,7 +710,7 @@ class PantaInputMethodService : InputMethodService(), FitBoardView.KeyListener {
             ShiftState.CAPS -> ShiftState.OFF
         }
         lastShiftTapMs = now
-        renderAltBoard()
+        refreshShiftUi()
     }
 
     private fun cancelTimersAndAi() {
@@ -1011,11 +1053,12 @@ class PantaInputMethodService : InputMethodService(), FitBoardView.KeyListener {
 
         bunsetsuRow.removeAllViews()
         if (!composing) {
-            // Sleek idle mode switcher: 12キー | ロマ字 | ABC
+            // Sleek idle mode switcher: かな | 英フリ | ABC | ロマ字
             val tabs = listOf(
-                KbMode.KANA_12 to "12キー",
-                KbMode.ROMAJI to "ロマ字",
-                KbMode.EN to "ABC"
+                KbMode.KANA_12 to "かな",
+                KbMode.EN_12 to "英フリ",
+                KbMode.EN to "ABC",
+                KbMode.ROMAJI to "ロマ字"
             )
             tabs.forEach { (m, label) ->
                 val active = mode == m
@@ -1196,7 +1239,7 @@ class PantaInputMethodService : InputMethodService(), FitBoardView.KeyListener {
             KbMode.EN -> buildQwertyRows(isEnglish = true)
             KbMode.NUM -> buildNumRows()
             KbMode.EMOJI -> buildEmojiRows()
-            KbMode.KANA_12 -> {}
+            KbMode.KANA_12, KbMode.EN_12 -> {}
         }
     }
 
@@ -1418,12 +1461,16 @@ class PantaInputMethodService : InputMethodService(), FitBoardView.KeyListener {
         private var activeDir = -1
         private var palette = Palette(ctx)
         private var glassMode = false
+        private var englishMode = false
+        private var upperCase = false
 
-        fun update(k: Int, dir: Int, pal: Palette, glass: Boolean) {
+        fun update(k: Int, dir: Int, pal: Palette, glass: Boolean, english: Boolean, upper: Boolean) {
             keyIndex = k
             activeDir = dir
             palette = pal
             glassMode = glass
+            englishMode = english
+            upperCase = upper
             invalidate()
         }
 
@@ -1446,13 +1493,21 @@ class PantaInputMethodService : InputMethodService(), FitBoardView.KeyListener {
             p.color = palette.primary
             canvas.drawCircle(cx + tx, cy + ty, r * 0.30f, p)
 
+            val rows = if (englishMode) FitShape.EN_ROWS else FitShape.ROWS
             p.textAlign = Paint.Align.CENTER
             for (d in -1..3) {
-                if (d + 1 >= FitShape.ROWS[keyIndex].length) continue
-                val label = if (keyIndex == FitShape.SMALL && d < 0) "大小" else FitShape.letter(keyIndex, d)
+                if (d + 1 >= rows[keyIndex].length) continue
+                val label = when {
+                    englishMode && keyIndex == FitShape.SMALL && d < 0 -> "a/A"
+                    englishMode && keyIndex == FitShape.SMALL && d == FitShape.UP -> "Shift"
+                    englishMode && keyIndex == FitShape.SMALL -> continue
+                    englishMode -> FitShape.enLetter(keyIndex, d, upperCase)
+                    keyIndex == FitShape.SMALL && d < 0 -> "大小"
+                    else -> FitShape.letter(keyIndex, d)
+                }
                 val x = cx + if (d == FitShape.LEFT) -off else if (d == FitShape.RIGHT) off else 0f
                 val y = cy + if (d == FitShape.UP) -off else if (d == FitShape.DOWN) off else 0f
-                p.textSize = if (label.length > 1) r * 0.23f else if (d == activeDir) r * 0.40f else r * 0.30f
+                p.textSize = if (label.length > 1) r * 0.21f else if (d == activeDir) r * 0.40f else r * 0.30f
                 p.color = if (d == activeDir) palette.onPrimary else if (glassMode) Color.WHITE else palette.onSurface
                 canvas.drawText(label, x, y - (p.ascent() + p.descent()) / 2f, p)
             }
