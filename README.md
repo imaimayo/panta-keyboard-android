@@ -1,37 +1,44 @@
 # Panta Keyboard (Android ネイティブ IME)
 
-[nanbeimerco/Panta-Morphe](https://github.com/nanbeimerco/Panta-Morphe) の中核機能とデザイン（Material 3 Expressive UI・Lucide アイコン・液体ガラス・公式アプリアイコン）を単独 Android `InputMethodService` として移植した完全オフライン（`INTERNET` 権限なし）日本語キーボードです。
+[nanbeimerco/Panta-Morphe](https://github.com/nanbeimerco/Panta-Morphe) の中核機能とデザイン（Material 3 Expressive UI・Lucide アイコン・液体ガラス・公式アプリアイコン）を単独 Android `InputMethodService` として移植した日本語・英語キーボードです。
 
-## 実装済み機能（v3.0.0）
-- **12キーの形を指に合わせる（メイン機能）**
-  - `FitShape.java` 準拠の **Voronoi セル成長アルゴリズム** による有機的なキー形状（傾き・角丸・隙間・ピル型端キー）
-  - **自分の指で測る（59回）**: タップとフリックを実際のキーボード上で計測し、各キーの位置・傾き・**フリック4方向の向き癖（`k.a[0..3]`）** を個別に学習
-  - **タップだけで測る（12回）**: 行の並びから傾きを自動推定
-  - 計測中の M3 Expressive バブルガイド、エラー時の揺れ＆触覚フィードバック、12キー進捗バー、点線グリッド切替、文字表示切替、曲線フリック矢印、完了時のクッキー型バッジ＆Voronoi 成長アニメーション、試し書き欄
-  - **ドラッグで微調整**: 周囲のキーが自動でよけて潰れない衝突回避アルゴリズム（`FitShape.settle()`）と滑らかな追従アニメーション、キー別の **傾き（-45°〜+45°）**・**大きさ（40%〜220%）** スライダー、60手 Undo、見本から編集時の自動コピー保存
-  - 見本5種（標準 / 右手の親指 / 左手の親指 / 両手の親指 / 斜め）＋自分の形の2分割ラジオ行
+## 主な機能（v3.1.0）
+
+- **Gemini AI 打ち間違い訂正・文脈変換（オプトイン）**
+  - `gemini-3.5-flash-lite`（デフォルト / `gemini-3.6-flash`・カスタムモデル ID 対応）の REST API と構造化 JSON 出力で、**12キーのフリック誤り・QWERTY ローマ字・英単語の打ち間違い訂正**と、文脈に応じた**自然な文節分割・漢字変換**を実行
+  - API キーは **Android Keystore（AES-GCM）** で端末内に暗号化保存（`接続テスト` ボタン付き）。キー未設定・オフ時は外部通信なしで動作
+  - **パスワード / PIN 欄は自動検知して AI 送信・学習・自動補正から除外**
+  - 変換バー右の **AI ボタン（星アイコン）** で即時実行、または入力が一息ついたタイミングで自動実行（ワンタップ `戻す` で元の入力を即復元）
+- **英語アルファベット直接入力モード（`ABC`）**
+  - `12キー` / `ロマ字` / `ABC` を上段モードタブ（またはキーボード下段）からワンタップ切替
+  - 12キーの `あa1` キーは `ABC`（英語直接入力）へ即座に切替
+  - 小文字・`Shift`（1文字大文字）・**ダブルタップ `Caps Lock`** をサポート。メール・URL・パスワード欄では自動で `ABC` モードへ切替
+  - `iphone` → `iPhone`、`github` → `GitHub` などの固有名詞表記補正と英単語タイポ補正に対応
+- **高精度オフライン文節分割・漢字変換（Viterbi DP + SKK-JISYO.ML）**
+  - `SKK-JISYO.ML`（約 4.5 万語：名詞・複合語・カタカナ語・活用語幹、`assets/ja_dict.gz` 約 415 KB）を同梱
+  - 従来の貪欲最長一致を **Viterbi / DP 最小コスト文節分割 + 五段・一段・形容詞の活用展開** に刷新し、助詞の1文字で単語が途中でちぎれる問題を解消
+  - 選択中文節の **1文字境界調整ボタン（`<` / `>`）**、分割ボタン、区切り線タップ結合に対応
+- **12キーの形を指に合わせる（Voronoi セル）**
+  - 59回タップ＆フリック計測 / 12回タップ計測 / ドラッグ微調整・衝突回避・傾き/大きさスライダー・60手 Undo
 - **液体ガラス（Liquid Glass）**
-  - Panta-Morphe 同梱の壁紙5種（柑橘・青海波・夜の街・花・夕焼け）＋端末からの「画像を追加」
-  - Android 13+ では **AGSL 屈折シェーダー**（色のにじみ・縁の光・押したときの光）で各 Voronoi キーまでリアルタイム屈折描画
-  - ガラスの種類（クリア / ハイブリッド / すりガラス）、文字色（自動 / 黒 / 白）、アクセントカラー、詳細スライダー調整
+  - 公式壁紙5種＋画像追加、Android 13+ AGSL 屈折シェーダー
 - **Material 3 Expressive UI & Lucide アイコン**
-  - ダイナミックカラー（`Palette`）、スクロール連動大タイトル、押下で角丸が変わるグループ行＆ピルボタン、エッジトゥエッジ表示
-  - `LucideIcon` ベクター描画、`panta_ic_adaptive` アプリアイコン
-- **文節編集バー＆ライブ変換**
-  - 分離型角丸バー、区切り線タップで結合、分割ボタン、ゴースト補完（タップで確定・長押しで最大4件一覧）
-  - 文節選択で右ボタンが `CHECK` → `BOOK_PLUS` に変化し、その場で単語・読みを登録（末尾の助詞を自動除外）
-  - 変換候補の学習履歴を端末内に保存（次回から優先表示）
-- **入力モード切替**: `12キー` / `QWERTY ローマ字（促音・撥音・拗音・打ち間違い自動補正・固有名詞大文字化）` / `数字` / `記号（☺記）`
+  - 絵文字ゼロのモノライン Lucide アイコン、動的カラー、グループ行アニメーション
 
-> **注記**: Mozkey / Zenz / Sumire のネイティブ推論ライブラリ（`libmozkey.so` / `zenz.gguf` / `libsumire.so`）は Gboard 本体の内部クラス（`MozcJni`）に結合して動作する設計のため、本単独 IME では端末内の変換辞書・学習履歴・ローマ字補正エンジンで動作しています。
-
-## デフォルトキーボード設定手順
+## セットアップ手順
 1. [Releases](https://github.com/imaimayo/panta-keyboard-android/releases/latest) から最新の APK をインストール
 2. **Panta Keyboard** アプリを開き、画面上部の手順をタップ：
    - **「1. キーボードを有効にする」** → `Panta Keyboard（日本語）` をオン
    - **「2. デフォルトキーボードに切り替える」** → `Panta Keyboard（日本語）` を選択
-3. **「12キーの形」** → **「自分の指で測る（59回）」** を開いて、あなたの指のクセを学習させてください。
+3. （任意）**「Gemini AI」** セクションで Google AI Studio の API キーを入力し、**「接続テスト」** を実行すると、Gemini による打ち間違い訂正・文脈変換が有効になります。
+4. **「12キーの形」** → **「自分の指で測る（59回）」** を開いて、あなたの指のクセを学習させてください。
+
+## 辞書再生成（開発者向け）
+```bash
+python3 scripts/build_dict.py
+```
 
 ## クレジット・ライセンス
 - 本プロジェクトは [nanbeimerco/Panta-Morphe](https://github.com/nanbeimerco/Panta-Morphe)（GPL-3.0）の `FitShape`・`FitLayouts`・`FitActivity`・`FitKeyboard`・`Glass`・`LucideIcon`・`Edge`・壁紙・アイコン資産を参考に移植しています。
+- 同梱辞書 `app/src/main/assets/ja_dict.gz` は [skk-dev/dict](https://github.com/skk-dev/dict) の `SKK-JISYO.ML`（GPL-2.0）からコンパイルしています。
 - Lucide Icons（ISC License）/ Liquid Glass shader reference（MIT License）。

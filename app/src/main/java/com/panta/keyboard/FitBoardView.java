@@ -37,7 +37,7 @@ final class FitBoardView extends View {
     }
 
     private static final float FLICK_UNITS = 13f;
-    private static final String[] OTHERS = {"元に戻す", "◀", "☺記", "あa1", "削除", "▶", "変換", "改行"};
+    private static final String[] OTHERS = {"元に戻す", "◀", "記号", "あa1", "削除", "▶", "変換", "改行"};
     private static final float[] ROUND = new float[FitShape.KEYS];
     static {
         for (int i = 0; i < FitShape.KEYS; i++) ROUND[i] = (i == 15 || i == 19) ? 13f : 4.2f;

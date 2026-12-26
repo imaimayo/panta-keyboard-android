@@ -1,15 +1,16 @@
 package com.panta.keyboard
 
 import android.content.Context
+import android.content.Intent
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
-import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.inputmethodservice.InputMethodService
 import android.os.Handler
 import android.os.Looper
+import android.text.InputType
 import android.text.SpannableString
 import android.text.Spanned
 import android.text.style.ForegroundColorSpan
@@ -18,7 +19,7 @@ import android.util.TypedValue
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.View
-import android.view.ViewGroup
+import android.view.inputmethod.EditorInfo
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
@@ -30,16 +31,24 @@ import kotlin.math.roundToInt
 
 /**
  * Standalone Android IME matching Panta-Morphe's visual design & core architecture:
- * - Material 3 Expressive dynamic Palette + Lucide icons
+ * - Material 3 Expressive dynamic Palette + Lucide icons (zero emojis)
  * - Liquid Glass background & per-key refraction (AGSL on Android 13+)
  * - Real 20-key Voronoi-grown FitBoardView connected via FitBridge to FitActivity
- * - Floating Gboard-style 5-character flick cross-popup bubble
- * - Detached rounded SegmentStrip with hairline merge dividers, ghost completion,
- *   BOOK_PLUS word registration morph, inline editor, split button, and candidate learning
- * - Modes: 12キー (kana) -> QWERTY (romaji + typo fix + canonical English) -> 数字, plus ☺記 emoji/symbols
+ * - SKK-JISYO.ML (~45k entries) + Viterbi DP Japanese clause segmentation
+ * - Gemini AI (3.5 Flash-Lite) typo correction & context-aware conversion (opt-in, Keystore key)
+ * - Modes: 12キー (kana), ローマ字 (QWERTY -> kana), ABC (direct English alphabet + Shift/Caps),
+ *          数字/記号 (NUM), 記号 (EMOJI)
  */
 class PantaInputMethodService : InputMethodService(), FitBoardView.KeyListener {
-    private enum class KbMode { KANA_12, QWERTY, NUM, EMOJI }
+    private enum class KbMode { KANA_12, ROMAJI, EN, NUM, EMOJI }
+    private enum class ShiftState { OFF, ONCE, CAPS }
+
+    private data class UndoSnapshot(
+        val rawKana: String,
+        val romajiBuf: String,
+        val rawEnglish: String,
+        val segments: List<Segment>
+    )
 
     private lateinit var engine: PantaEngine
     private lateinit var c: Palette
@@ -48,7 +57,11 @@ class PantaInputMethodService : InputMethodService(), FitBoardView.KeyListener {
     private lateinit var bunsetsuRow: LinearLayout
     private lateinit var candidateWrap: HorizontalScrollView
     private lateinit var candidateRow: LinearLayout
+    private lateinit var shrinkBtn: ImageView
+    private lateinit var extendBtn: ImageView
     private lateinit var splitBtn: ImageView
+    private lateinit var aiBtn: FrameLayout
+    private lateinit var aiIcon: ImageView
     private lateinit var actionBtn: FrameLayout
     private lateinit var actionIcon: ImageView
     private lateinit var regPanel: LinearLayout
@@ -56,6 +69,7 @@ class PantaInputMethodService : InputMethodService(), FitBoardView.KeyListener {
     private lateinit var regReadInput: EditText
     private lateinit var typoBar: LinearLayout
     private lateinit var typoText: TextView
+    private lateinit var typoActionBtn: TextView
     private lateinit var boardHost: FrameLayout
     private lateinit var fitBoard: FitBoardView
     private lateinit var altBoard: LinearLayout
@@ -65,16 +79,26 @@ class PantaInputMethodService : InputMethodService(), FitBoardView.KeyListener {
 
     private val handler = Handler(Looper.getMainLooper())
     private var mode = KbMode.KANA_12
+    private var lastNormalMode = KbMode.KANA_12
+    private var shiftState = ShiftState.OFF
+    private var lastShiftTapMs = 0L
+    private var isPasswordField = false
+    private var isDirectEnglishField = false
+
     private var rawKana = ""
     private var romajiBuf = ""
+    private var rawEnglish = ""
     private var segments = mutableListOf<Segment>()
     private var selectedIdx: Int? = null
     private var ghostHits = emptyList<GhostSuggestion>()
     private var showGhostList = false
     private var lastCommitted = ""
-    private var lastTypoPrevKana = ""
-    private var lastTypoPrevRom = ""
-    private var qwertyShifted = false
+
+    private var undoSnap: UndoSnapshot? = null
+    private var lastAutoFixedSource = ""
+    private var typoBarShowsSettings = false
+    private var aiLoading = false
+    private var aiGen = 0L
 
     private val fitListener = object : FitBridge.Listener {
         override fun onFitSettingsChanged() {
@@ -99,7 +123,7 @@ class PantaInputMethodService : InputMethodService(), FitBoardView.KeyListener {
     }
 
     private val ghostRunnable = Runnable {
-        if (engine.isGhostEnabled() && selectedIdx == null && rawKana.isNotEmpty()) {
+        if (engine.isGhostEnabled() && selectedIdx == null && rawKana.isNotEmpty() && rawEnglish.isEmpty()) {
             ghostHits = engine.findGhosts(rawKana)
             showGhostList = false
             renderBars()
@@ -107,7 +131,13 @@ class PantaInputMethodService : InputMethodService(), FitBoardView.KeyListener {
     }
 
     private val typoRunnable = Runnable {
-        if (engine.isTypoAutoFixEnabled()) checkTypoCorrection()
+        if (!isPasswordField && engine.isTypoAutoFixEnabled()) checkOfflineTypoCorrection()
+    }
+
+    private val geminiAutoRunnable = Runnable {
+        if (!isPasswordField && GeminiStore.isReady(this) && GeminiStore.isAutoConvertEnabled(this)) {
+            triggerGemini(manual = false)
+        }
     }
 
     override fun onCreate() {
@@ -127,10 +157,45 @@ class PantaInputMethodService : InputMethodService(), FitBoardView.KeyListener {
     }
 
     override fun onDestroy() {
+        cancelTimersAndAi()
         dismissFlickPopup()
         FitBridge.unregisterListener(fitListener)
         GlassStore.registerListener(null)
         super.onDestroy()
+    }
+
+    override fun onStartInputView(info: EditorInfo?, restarting: Boolean) {
+        super.onStartInputView(info, restarting)
+        val inputType = info?.inputType ?: 0
+        val cls = inputType and InputType.TYPE_MASK_CLASS
+        val variation = inputType and InputType.TYPE_MASK_VARIATION
+
+        isPasswordField = when (cls) {
+            InputType.TYPE_CLASS_TEXT -> variation == InputType.TYPE_TEXT_VARIATION_PASSWORD ||
+                variation == InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD ||
+                variation == InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD
+            InputType.TYPE_CLASS_NUMBER -> variation == InputType.TYPE_NUMBER_VARIATION_PASSWORD
+            else -> false
+        }
+        isDirectEnglishField = isPasswordField || (cls == InputType.TYPE_CLASS_TEXT && (
+            variation == InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS ||
+                variation == InputType.TYPE_TEXT_VARIATION_WEB_EMAIL_ADDRESS ||
+                variation == InputType.TYPE_TEXT_VARIATION_URI
+            ))
+
+        if (!restarting) {
+            clearComposingState()
+            shiftState = ShiftState.OFF
+            mode = when {
+                cls == InputType.TYPE_CLASS_NUMBER || cls == InputType.TYPE_CLASS_PHONE -> KbMode.NUM
+                isDirectEnglishField -> KbMode.EN
+                else -> lastNormalMode
+            }
+        }
+        if (::rootFrame.isInitialized) {
+            showBoardMode()
+            renderBars()
+        }
     }
 
     override fun onWindowShown() {
@@ -140,11 +205,13 @@ class PantaInputMethodService : InputMethodService(), FitBoardView.KeyListener {
             applyThemeColors()
             fitBoard.setPalette(c)
             fitBoard.reload(false)
+            showBoardMode()
             renderBars()
         }
     }
 
     override fun onWindowHidden() {
+        cancelTimersAndAi()
         dismissFlickPopup()
         super.onWindowHidden()
     }
@@ -158,7 +225,7 @@ class PantaInputMethodService : InputMethodService(), FitBoardView.KeyListener {
             setPadding(dp(4f), dp(4f), dp(4f), dp(10f))
         }
 
-        // Typo auto-fix toast bar
+        // Typo auto-fix / Gemini correction / notice bar
         typoBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -168,16 +235,19 @@ class PantaInputMethodService : InputMethodService(), FitBoardView.KeyListener {
         }
         typoText = M3Views.text(this, "", 12f, c.onPrimaryContainer)
         typoBar.addView(typoText, LinearLayout.LayoutParams(0, -2, 1f))
-        typoBar.addView(M3Views.text(this, "戻す", 12f, c.primary).apply {
+        typoActionBtn = M3Views.text(this, "戻す", 12f, c.primary).apply {
             background = roundBg(c.surface, 10f)
             setPadding(dp(10f), dp(4f), dp(10f), dp(4f))
             setOnClickListener {
-                rawKana = lastTypoPrevKana
-                romajiBuf = lastTypoPrevRom
-                typoBar.visibility = View.GONE
-                updateSegments()
+                if (typoBarShowsSettings) {
+                    typoBar.visibility = View.GONE
+                    openSettings()
+                } else {
+                    restoreUndoSnapshot()
+                }
             }
-        })
+        }
+        typoBar.addView(typoActionBtn)
         rootFrame.addView(typoBar, LinearLayout.LayoutParams(-1, -2).apply {
             setMargins(dp(4f), 0, dp(4f), dp(4f))
         })
@@ -187,7 +257,7 @@ class PantaInputMethodService : InputMethodService(), FitBoardView.KeyListener {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             minimumHeight = dp(46f)
-            setPadding(dp(8f), dp(4f), dp(6f), dp(4f))
+            setPadding(dp(6f), dp(4f), dp(6f), dp(4f))
         }
         val stripScroll = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false }
         bunsetsuRow = LinearLayout(this).apply {
@@ -197,15 +267,33 @@ class PantaInputMethodService : InputMethodService(), FitBoardView.KeyListener {
         stripScroll.addView(bunsetsuRow)
         stripCard.addView(stripScroll, LinearLayout.LayoutParams(0, -2, 1f))
 
+        shrinkBtn = stripToolIcon(LucideIcon.CHEVRON_LEFT, "文節を短く") { resizeSelectedSegment(-1) }
+        stripCard.addView(shrinkBtn, LinearLayout.LayoutParams(dp(32f), dp(34f)).apply { marginStart = dp(3f) })
+
+        extendBtn = stripToolIcon(LucideIcon.CHEVRON_RIGHT, "文節を長く") { resizeSelectedSegment(1) }
+        stripCard.addView(extendBtn, LinearLayout.LayoutParams(dp(32f), dp(34f)).apply { marginStart = dp(3f) })
+
         splitBtn = ImageView(this).apply {
             setImageResource(R.drawable.ic_lucide_split)
             setColorFilter(c.onSurface)
             background = roundBg(c.surfaceHighest, 10f)
-            setPadding(dp(7f), dp(7f), dp(7f), dp(7f))
+            setPadding(dp(6f), dp(6f), dp(6f), dp(6f))
+            contentDescription = "文節を分割"
             visibility = View.GONE
             setOnClickListener { splitSelectedSegment() }
         }
-        stripCard.addView(splitBtn, LinearLayout.LayoutParams(dp(34f), dp(34f)).apply { marginStart = dp(4f) })
+        stripCard.addView(splitBtn, LinearLayout.LayoutParams(dp(32f), dp(34f)).apply { marginStart = dp(3f) })
+
+        aiBtn = FrameLayout(this).apply {
+            contentDescription = "Gemini AI で訂正・変換"
+            background = roundBg(c.surfaceHighest, 12f)
+            setOnClickListener { triggerGemini(manual = true) }
+        }
+        aiIcon = ImageView(this).apply {
+            setImageDrawable(LucideIcon(LucideIcon.SPARKLES, c.primary))
+        }
+        aiBtn.addView(aiIcon, FrameLayout.LayoutParams(dp(18f), dp(18f), Gravity.CENTER))
+        stripCard.addView(aiBtn, LinearLayout.LayoutParams(dp(34f), dp(36f)).apply { marginStart = dp(4f) })
 
         actionBtn = FrameLayout(this).apply {
             setOnClickListener {
@@ -216,7 +304,7 @@ class PantaInputMethodService : InputMethodService(), FitBoardView.KeyListener {
             setImageDrawable(LucideIcon(LucideIcon.CHECK, c.onPrimary))
         }
         actionBtn.addView(actionIcon, FrameLayout.LayoutParams(dp(20f), dp(20f), Gravity.CENTER))
-        stripCard.addView(actionBtn, LinearLayout.LayoutParams(dp(38f), dp(36f)).apply { marginStart = dp(6f) })
+        stripCard.addView(actionBtn, LinearLayout.LayoutParams(dp(36f), dp(36f)).apply { marginStart = dp(5f) })
 
         rootFrame.addView(stripCard, LinearLayout.LayoutParams(-1, -2).apply {
             setMargins(dp(4f), 0, dp(4f), dp(4f))
@@ -282,7 +370,7 @@ class PantaInputMethodService : InputMethodService(), FitBoardView.KeyListener {
         candidateWrap.addView(candidateRow)
         rootFrame.addView(candidateWrap, LinearLayout.LayoutParams(-1, dp(40f)))
 
-        // Keyboard host: FitBoardView (12-key Voronoi) + altBoard (QWERTY / NUM / EMOJI)
+        // Keyboard host: FitBoardView (12-key Voronoi) + altBoard (ROMAJI / EN / NUM / EMOJI)
         boardHost = FrameLayout(this)
         fitBoard = FitBoardView(this).apply { setKeyListener(this@PantaInputMethodService) }
         altBoard = LinearLayout(this).apply {
@@ -300,26 +388,35 @@ class PantaInputMethodService : InputMethodService(), FitBoardView.KeyListener {
         return rootFrame
     }
 
+    private fun stripToolIcon(icon: Int, desc: String, onTap: () -> Unit): ImageView = ImageView(this).apply {
+        setImageDrawable(LucideIcon(icon, c.onSurface))
+        background = roundBg(c.surfaceHighest, 10f)
+        setPadding(dp(6f), dp(6f), dp(6f), dp(6f))
+        contentDescription = desc
+        visibility = View.GONE
+        setOnClickListener { onTap() }
+    }
+
     private fun applyThemeColors() {
         val glassOn = GlassStore.isEnabled(this)
         if (glassOn) {
             val lightInk = GlassStore.isLightInk(this)
-            stripCard.background = roundBg(if (lightInk) 0x52161B26 else 0x80FFFFFF.toInt(), 18f,
-                if (lightInk) 0x66FFFFFF else 0xAAFFFFFF.toInt(), dp(1f))
+            stripCard.background = roundBg(
+                if (lightInk) 0x52161B26 else 0x80FFFFFF.toInt(),
+                18f,
+                if (lightInk) 0x66FFFFFF else 0xAAFFFFFF.toInt(),
+                dp(1f)
+            )
             rootFrame.setBackgroundColor(Color.TRANSPARENT)
         } else {
             stripCard.background = roundBg(c.surface, 18f)
             rootFrame.setBackgroundColor(c.background)
         }
-        actionBtn.background = roundBg(if (selectedIdx != null) c.primaryContainer else c.primary, 12f)
-        actionIcon.setImageDrawable(
-            LucideIcon(if (selectedIdx != null) LucideIcon.BOOK_PLUS else LucideIcon.CHECK,
-                if (selectedIdx != null) c.onPrimaryContainer else c.onPrimary)
-        )
         rootFrame.invalidate()
     }
 
     private fun showBoardMode() {
+        if (!::fitBoard.isInitialized) return
         if (mode == KbMode.KANA_12) {
             fitBoard.visibility = View.VISIBLE
             altBoard.visibility = View.GONE
@@ -330,12 +427,34 @@ class PantaInputMethodService : InputMethodService(), FitBoardView.KeyListener {
         }
     }
 
+    private fun switchMode(target: KbMode) {
+        if (target == mode) return
+        if (rawEnglish.isNotEmpty() && target != KbMode.EN) commitAll()
+        if ((rawKana.isNotEmpty() || romajiBuf.isNotEmpty()) && (target == KbMode.EN || target == KbMode.NUM)) commitAll()
+        mode = target
+        if (!isDirectEnglishField && (target == KbMode.KANA_12 || target == KbMode.ROMAJI || target == KbMode.EN)) {
+            lastNormalMode = target
+        }
+        showBoardMode()
+        renderBars()
+    }
+
+    private fun openSettings() {
+        runCatching {
+            val i = Intent(this, SettingsActivity::class.java).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            startActivity(i)
+        }
+    }
+
     // ---------- FitBoardView.KeyListener ----------
 
     override fun onKanaText(ch: String) {
-        typoBar.visibility = View.GONE
+        hideTypoBar()
+        if (rawEnglish.isNotEmpty()) commitAll()
         rawKana += ch
-        updateSegments()
+        updateSegments(scheduleAi = true)
     }
 
     override fun onSpecialKey(keyIndex: Int) {
@@ -343,8 +462,8 @@ class PantaInputMethodService : InputMethodService(), FitBoardView.KeyListener {
             -100 -> applyDakuten()
             12 -> performUndo()
             13 -> moveCursorOrFocus(-1)
-            14 -> { mode = KbMode.EMOJI; showBoardMode() }
-            15 -> { mode = KbMode.QWERTY; showBoardMode() }
+            14 -> switchMode(KbMode.EMOJI)
+            15 -> switchMode(KbMode.EN) // "あa1" jumps directly to real English alphabet input
             17 -> moveCursorOrFocus(1)
             18 -> handleConvertOrSpace()
             19 -> handleEnter()
@@ -390,22 +509,19 @@ class PantaInputMethodService : InputMethodService(), FitBoardView.KeyListener {
         val last = rawKana.takeLast(1)
         val replaced = engine.dakutenMap[last] ?: return
         rawKana = rawKana.dropLast(1) + replaced
-        updateSegments()
+        updateSegments(scheduleAi = true)
     }
 
     private fun performUndo() {
-        if (typoBar.visibility == View.VISIBLE) {
-            rawKana = lastTypoPrevKana
-            romajiBuf = lastTypoPrevRom
-            typoBar.visibility = View.GONE
-            updateSegments()
+        if (typoBar.visibility == View.VISIBLE && !typoBarShowsSettings) {
+            restoreUndoSnapshot()
             return
         }
-        if (rawKana.isEmpty() && lastCommitted.isNotEmpty()) {
+        if (rawKana.isEmpty() && rawEnglish.isEmpty() && lastCommitted.isNotEmpty()) {
             currentInputConnection?.deleteSurroundingText(lastCommitted.length, 0)
             rawKana = lastCommitted
             lastCommitted = ""
-            updateSegments()
+            updateSegments(scheduleAi = false)
             return
         }
         if (selectedIdx != null) {
@@ -414,6 +530,40 @@ class PantaInputMethodService : InputMethodService(), FitBoardView.KeyListener {
             return
         }
         backspace()
+    }
+
+    private fun saveUndoSnapshot() {
+        undoSnap = UndoSnapshot(
+            rawKana = rawKana,
+            romajiBuf = romajiBuf,
+            rawEnglish = rawEnglish,
+            segments = segments.map { it.copy() }
+        )
+    }
+
+    private fun restoreUndoSnapshot() {
+        val snap = undoSnap ?: return
+        cancelTimersAndAi()
+        lastAutoFixedSource = snap.rawKana + snap.romajiBuf + snap.rawEnglish
+        rawKana = snap.rawKana
+        romajiBuf = snap.romajiBuf
+        rawEnglish = snap.rawEnglish
+        segments = snap.segments.map { it.copy() }.toMutableList()
+        selectedIdx = null
+        typoBar.visibility = View.GONE
+        updateComposing()
+        renderBars()
+    }
+
+    private fun showTypoMessage(msg: String, showSettings: Boolean = false) {
+        typoBarShowsSettings = showSettings
+        typoText.text = msg
+        typoActionBtn.text = if (showSettings) "設定" else "戻す"
+        typoBar.visibility = View.VISIBLE
+    }
+
+    private fun hideTypoBar() {
+        if (typoBar.visibility == View.VISIBLE) typoBar.visibility = View.GONE
     }
 
     private fun moveCursorOrFocus(delta: Int) {
@@ -429,6 +579,13 @@ class PantaInputMethodService : InputMethodService(), FitBoardView.KeyListener {
     }
 
     private fun handleConvertOrSpace() {
+        if (rawEnglish.isNotEmpty()) {
+            val fixed = engine.canonicalizeEnglish(rawEnglish)
+            currentInputConnection?.commitText("$fixed ", 1)
+            clearComposingState()
+            renderBars()
+            return
+        }
         if (segments.isEmpty() && romajiBuf.isEmpty()) {
             currentInputConnection?.commitText(if (mode == KbMode.KANA_12) "　" else " ", 1)
             return
@@ -436,16 +593,17 @@ class PantaInputMethodService : InputMethodService(), FitBoardView.KeyListener {
         val idx = selectedIdx ?: 0
         if (idx in segments.indices) {
             selectedIdx = idx
-            val cands = engine.getCandidates(segments[idx].read)
-            val next = (cands.indexOf(segments[idx].text) + 1) % cands.size
-            segments[idx].text = cands[next]
+            val seg = segments[idx]
+            val cands = engine.getCandidates(seg.read, seg.alts)
+            val next = (cands.indexOf(seg.text) + 1) % cands.size
+            seg.text = cands[next]
             updateComposing()
             renderBars()
         }
     }
 
     private fun handleEnter() {
-        if (segments.isNotEmpty() || romajiBuf.isNotEmpty()) {
+        if (segments.isNotEmpty() || romajiBuf.isNotEmpty() || rawEnglish.isNotEmpty()) {
             commitAll()
         } else {
             currentInputConnection?.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ENTER))
@@ -453,64 +611,255 @@ class PantaInputMethodService : InputMethodService(), FitBoardView.KeyListener {
         }
     }
 
-    private fun appendRomaji(ch: String) {
-        typoBar.visibility = View.GONE
-        if (qwertyShifted) {
-            currentInputConnection?.commitText(ch.uppercase(), 1)
-            qwertyShifted = false
+    private fun appendEnglish(rawKey: String) {
+        hideTypoBar()
+        val ch = if (shiftState == ShiftState.OFF) rawKey else rawKey.uppercase()
+        if (shiftState == ShiftState.ONCE) {
+            shiftState = ShiftState.OFF
             renderAltBoard()
+        }
+        val isWordChar = rawKey.length == 1 && (rawKey[0] in 'a'..'z' || rawKey[0] == '\'')
+        if (isDirectEnglishField || !isWordChar) {
+            if (rawEnglish.isNotEmpty()) {
+                val fixed = if (!isPasswordField) engine.canonicalizeEnglish(rawEnglish) else rawEnglish
+                currentInputConnection?.commitText(fixed + ch, 1)
+                clearComposingState()
+            } else {
+                currentInputConnection?.commitText(ch, 1)
+            }
+            renderBars()
+            return
+        }
+        rawEnglish += ch
+        updateComposing()
+        scheduleTypoAndGemini()
+        renderBars()
+    }
+
+    private fun appendRomaji(ch: String) {
+        hideTypoBar()
+        if (rawEnglish.isNotEmpty()) commitAll()
+        if (shiftState != ShiftState.OFF) {
+            val out = ch.uppercase()
+            if (shiftState == ShiftState.ONCE) {
+                shiftState = ShiftState.OFF
+                renderAltBoard()
+            }
+            currentInputConnection?.commitText(out, 1)
             return
         }
         romajiBuf += ch
         if (ch in listOf(",", ".", "!", "?")) {
-            if (engine.isTypoAutoFixEnabled()) checkTypoCorrection()
+            if (!isPasswordField && engine.isTypoAutoFixEnabled()) checkOfflineTypoCorrection()
         }
         val (produced, rest) = engine.consumeRomaji(romajiBuf)
         if (produced.isNotEmpty()) {
             rawKana += produced
             romajiBuf = rest
         }
-        updateSegments()
-        handler.removeCallbacks(typoRunnable)
-        handler.postDelayed(typoRunnable, 500)
+        updateSegments(scheduleAi = true)
     }
 
-    private fun checkTypoCorrection() {
-        if (mode != KbMode.QWERTY) return
-        val combined = (rawKana + romajiBuf).lowercase()
-        for ((wrong, right) in engine.romajiTypoMap) {
-            if (combined.endsWith(wrong) || romajiBuf.lowercase().endsWith(wrong)) {
-                lastTypoPrevKana = rawKana
-                lastTypoPrevRom = romajiBuf
-                rawKana = if (romajiBuf.lowercase().endsWith(wrong)) rawKana + right else right
-                romajiBuf = ""
-                typoText.text = "自動補正: $wrong → $right"
-                typoBar.visibility = View.VISIBLE
-                updateSegments()
-                return
+    private fun handleShiftTap() {
+        val now = System.currentTimeMillis()
+        shiftState = when (shiftState) {
+            ShiftState.OFF -> ShiftState.ONCE
+            ShiftState.ONCE -> if (now - lastShiftTapMs < 420L) ShiftState.CAPS else ShiftState.OFF
+            ShiftState.CAPS -> ShiftState.OFF
+        }
+        lastShiftTapMs = now
+        renderAltBoard()
+    }
+
+    private fun cancelTimersAndAi() {
+        handler.removeCallbacks(ghostRunnable)
+        handler.removeCallbacks(typoRunnable)
+        handler.removeCallbacks(geminiAutoRunnable)
+        aiGen++
+        if (aiLoading) aiLoading = false
+        GeminiClient.cancelPending()
+    }
+
+    private fun scheduleTypoAndGemini() {
+        handler.removeCallbacks(typoRunnable)
+        handler.removeCallbacks(geminiAutoRunnable)
+        if (isPasswordField) return
+        if (engine.isTypoAutoFixEnabled()) {
+            handler.postDelayed(typoRunnable, 480)
+        }
+        if (GeminiStore.isReady(this) && GeminiStore.isAutoConvertEnabled(this)) {
+            handler.postDelayed(geminiAutoRunnable, 760)
+        }
+    }
+
+    private fun checkOfflineTypoCorrection() {
+        if (rawEnglish.isNotEmpty()) {
+            if (rawEnglish == lastAutoFixedSource) return
+            val fixed = engine.suggestEnglishFix(rawEnglish) ?: return
+            if (fixed != rawEnglish) {
+                saveUndoSnapshot()
+                val before = rawEnglish
+                rawEnglish = fixed
+                lastAutoFixedSource = fixed
+                showTypoMessage("自動補正: $before → $fixed")
+                updateComposing()
+                renderBars()
+            }
+            return
+        }
+
+        val combined = (rawKana + romajiBuf)
+        if (combined.isEmpty() || combined == lastAutoFixedSource) return
+
+        // 1. QWERTY romaji typo map
+        if (mode == KbMode.ROMAJI) {
+            val lower = combined.lowercase()
+            val romLower = romajiBuf.lowercase()
+            for ((wrong, right) in engine.romajiTypoMap) {
+                if (lower.endsWith(wrong) || romLower.endsWith(wrong)) {
+                    saveUndoSnapshot()
+                    rawKana = if (romLower.endsWith(wrong)) rawKana + right else right
+                    romajiBuf = ""
+                    lastAutoFixedSource = rawKana
+                    showTypoMessage("自動補正: $wrong → $right")
+                    updateSegments(scheduleAi = false)
+                    return
+                }
+            }
+        }
+
+        // 2. 12-key kana flick / dakuten / small-kana typo fix (only when no exact word matched)
+        if (romajiBuf.isEmpty() && rawKana.length >= 3) {
+            val suggested = engine.suggestKanaTypo(rawKana)
+            if (suggested != null && suggested != rawKana) {
+                saveUndoSnapshot()
+                val before = rawKana
+                rawKana = suggested
+                lastAutoFixedSource = suggested
+                showTypoMessage("自動補正: $before → $suggested")
+                updateSegments(scheduleAi = false)
             }
         }
     }
 
+    private fun triggerGemini(manual: Boolean) {
+        if (isPasswordField) {
+            if (manual) showTypoMessage("パスワード欄では AI 送信しません", showSettings = false)
+            return
+        }
+        if (!GeminiStore.hasApiKey(this)) {
+            if (manual) showTypoMessage("Gemini API キーが未設定です", showSettings = true)
+            return
+        }
+        if (!GeminiStore.isEnabled(this)) {
+            if (manual) showTypoMessage("Gemini AI がオフです", showSettings = true)
+            return
+        }
+
+        // English correction mode
+        if (rawEnglish.length >= 2) {
+            val targetEn = rawEnglish
+            val gen = ++aiGen
+            aiLoading = true
+            renderBars()
+            GeminiClient.correctEnglish(this, targetEn, onResult = { res ->
+                if (gen != aiGen || rawEnglish != targetEn) return@correctEnglish
+                aiLoading = false
+                if (res != null && res.corrected && res.text != targetEn) {
+                    saveUndoSnapshot()
+                    rawEnglish = res.text
+                    lastAutoFixedSource = res.text
+                    showTypoMessage("Gemini 訂正: $targetEn → ${res.text}")
+                    updateComposing()
+                } else if (manual && res != null) {
+                    showTypoMessage("Gemini 確認済み（修正なし）", showSettings = false)
+                }
+                renderBars()
+            }, onError = { err ->
+                if (gen != aiGen) return@correctEnglish
+                aiLoading = false
+                if (manual) showTypoMessage("Gemini: $err", showSettings = true)
+                renderBars()
+            })
+            return
+        }
+
+        // Japanese typo correction + bunsetsu segmentation + kanji conversion
+        val fullInput = rawKana + romajiBuf
+        val minLen = if (manual) 1 else 2
+        if (fullInput.length < minLen) return
+        if (!manual && fullInput == lastAutoFixedSource) return
+
+        val snapKana = rawKana
+        val snapRom = romajiBuf
+        val beforeCursor = currentInputConnection?.getTextBeforeCursor(32, 0)?.toString().orEmpty()
+        val gen = ++aiGen
+        aiLoading = true
+        renderBars()
+
+        GeminiClient.convertJapanese(this, fullInput, beforeCursor, onResult = { res ->
+            if (gen != aiGen || rawKana != snapKana || romajiBuf != snapRom) return@convertJapanese
+            aiLoading = false
+            if (res == null || res.segments.isEmpty()) {
+                renderBars()
+                return@convertJapanese
+            }
+            val prevDisplay = segments.joinToString("") { it.text } + romajiBuf
+            val nextDisplay = res.segments.joinToString("") { it.text }
+            val changedRead = res.correctedInput != fullInput
+            val changedSurface = nextDisplay != prevDisplay || res.segments.size != segments.size
+
+            if (changedRead || changedSurface) {
+                saveUndoSnapshot()
+                rawKana = res.correctedInput
+                romajiBuf = ""
+                segments = res.segments.toMutableList()
+                selectedIdx = null
+                ghostHits = emptyList()
+                showGhostList = false
+                lastAutoFixedSource = rawKana
+                if (res.corrected && changedRead) {
+                    showTypoMessage("Gemini 訂正: $fullInput → ${res.correctedInput}")
+                }
+                updateComposing()
+            } else if (manual) {
+                showTypoMessage("Gemini 確認済み（最適な変換です）", showSettings = false)
+            }
+            renderBars()
+        }, onError = { err ->
+            if (gen != aiGen) return@convertJapanese
+            aiLoading = false
+            if (manual) showTypoMessage("Gemini: $err", showSettings = true)
+            renderBars()
+        })
+    }
+
     private fun backspace() {
+        cancelTimersAndAi()
         when {
+            rawEnglish.isNotEmpty() -> {
+                rawEnglish = rawEnglish.dropLast(1)
+                updateComposing()
+                renderBars()
+            }
             romajiBuf.isNotEmpty() -> {
                 romajiBuf = romajiBuf.dropLast(1)
-                updateSegments()
+                updateSegments(scheduleAi = false)
             }
             rawKana.isNotEmpty() -> {
                 rawKana = rawKana.dropLast(1)
-                updateSegments()
+                updateSegments(scheduleAi = false)
             }
             else -> currentInputConnection?.deleteSurroundingText(1, 0)
         }
     }
 
     private fun updateComposing() {
-        currentInputConnection?.setComposingText(segments.joinToString("") { it.text } + romajiBuf, 1)
+        val text = if (rawEnglish.isNotEmpty()) rawEnglish else segments.joinToString("") { it.text } + romajiBuf
+        currentInputConnection?.setComposingText(text, 1)
     }
 
-    private fun updateSegments() {
+    private fun updateSegments(scheduleAi: Boolean) {
         segments = engine.segment(rawKana)
         if (selectedIdx != null && (selectedIdx ?: 0) >= segments.size) {
             selectedIdx = null
@@ -523,24 +872,46 @@ class PantaInputMethodService : InputMethodService(), FitBoardView.KeyListener {
         if (rawKana.isNotEmpty() && selectedIdx == null && engine.isGhostEnabled()) {
             handler.postDelayed(ghostRunnable, 300)
         }
+        if (scheduleAi) {
+            scheduleTypoAndGemini()
+        } else {
+            aiGen++
+            aiLoading = false
+            GeminiClient.cancelPending()
+        }
         renderBars()
     }
 
-    private fun commitAll() {
-        val text = segments.joinToString("") { it.text } + romajiBuf
-        if (text.isNotEmpty()) {
-            segments.forEach { engine.recordChoice(it.read, it.text) }
-            lastCommitted = rawKana
-            currentInputConnection?.commitText(text, 1)
-        }
+    private fun clearComposingState() {
+        cancelTimersAndAi()
         rawKana = ""
         romajiBuf = ""
+        rawEnglish = ""
         segments.clear()
         selectedIdx = null
         ghostHits = emptyList()
         showGhostList = false
-        regPanel.visibility = View.GONE
-        typoBar.visibility = View.GONE
+        undoSnap = null
+        if (::regPanel.isInitialized) regPanel.visibility = View.GONE
+        if (::typoBar.isInitialized) typoBar.visibility = View.GONE
+    }
+
+    private fun commitAll() {
+        val text = if (rawEnglish.isNotEmpty()) {
+            if (!isPasswordField) engine.canonicalizeEnglish(rawEnglish) else rawEnglish
+        } else {
+            segments.joinToString("") { it.text } + romajiBuf
+        }
+        if (text.isNotEmpty()) {
+            if (!isPasswordField && rawEnglish.isEmpty()) {
+                segments.forEach { engine.recordChoice(it.read, it.text) }
+                lastCommitted = rawKana
+            } else {
+                lastCommitted = ""
+            }
+            currentInputConnection?.commitText(text, 1)
+        }
+        clearComposingState()
         renderBars()
     }
 
@@ -584,6 +955,40 @@ class PantaInputMethodService : InputMethodService(), FitBoardView.KeyListener {
         renderBars()
     }
 
+    /** Shrinks (-1) or extends (+1) the selected segment's right boundary by 1 character. */
+    private fun resizeSelectedSegment(delta: Int) {
+        val idx = selectedIdx ?: return
+        if (idx !in segments.indices) return
+        val cur = segments[idx]
+        if (delta < 0) {
+            if (cur.read.length <= 1) return
+            val keep = cur.read.dropLast(1)
+            val move = cur.read.takeLast(1)
+            segments[idx] = Segment(keep, engine.getCandidates(keep).first())
+            if (idx < segments.lastIndex) {
+                val nextRead = move + segments[idx + 1].read
+                segments[idx + 1] = Segment(nextRead, engine.getCandidates(nextRead).first())
+            } else {
+                segments.add(idx + 1, Segment(move, engine.getCandidates(move).first()))
+            }
+        } else {
+            if (idx >= segments.lastIndex) return
+            val next = segments[idx + 1]
+            if (next.read.isEmpty()) return
+            val pull = next.read.take(1)
+            val newCur = cur.read + pull
+            segments[idx] = Segment(newCur, engine.getCandidates(newCur).first())
+            val rem = next.read.drop(1)
+            if (rem.isEmpty()) {
+                segments.removeAt(idx + 1)
+            } else {
+                segments[idx + 1] = Segment(rem, engine.getCandidates(rem).first())
+            }
+        }
+        updateComposing()
+        renderBars()
+    }
+
     private fun acceptGhost(item: GhostSuggestion, useFull: Boolean) {
         val base = rawKana.dropLast(item.trigger.length)
         val chosenText = if (useFull) item.full else engine.shortenSubtitle(item.full)
@@ -600,12 +1005,37 @@ class PantaInputMethodService : InputMethodService(), FitBoardView.KeyListener {
         val glassOn = GlassStore.isEnabled(this)
         val textInk = if (glassOn) GlassStore.inkColor(this) else c.onSurface
         val mutedInk = if (glassOn) Palette.mix(textInk, Color.TRANSPARENT, 0.45f) else c.onSurfaceVariant
+        val accent = if (glassOn) GlassStore.readLook(this).accent else c.primaryContainer
+
+        val composing = segments.isNotEmpty() || romajiBuf.isNotEmpty() || rawEnglish.isNotEmpty()
 
         bunsetsuRow.removeAllViews()
-        if (segments.isEmpty() && romajiBuf.isEmpty()) {
-            bunsetsuRow.addView(M3Views.text(this, "Panta", 13.5f, mutedInk).apply {
-                setPadding(dp(8f), dp(4f), dp(8f), dp(4f))
-            })
+        if (!composing) {
+            // Sleek idle mode switcher: 12キー | ロマ字 | ABC
+            val tabs = listOf(
+                KbMode.KANA_12 to "12キー",
+                KbMode.ROMAJI to "ロマ字",
+                KbMode.EN to "ABC"
+            )
+            tabs.forEach { (m, label) ->
+                val active = mode == m
+                val pill = M3Views.text(
+                    this, label, 12.5f,
+                    if (active) (if (glassOn) Color.WHITE else c.onPrimaryContainer) else mutedInk
+                ).apply {
+                    typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                    setPadding(dp(11f), dp(5f), dp(11f), dp(5f))
+                    if (active) background = roundBg(accent, 14f)
+                    setOnClickListener { switchMode(m) }
+                }
+                bunsetsuRow.addView(pill, LinearLayout.LayoutParams(-2, -2).apply { marginEnd = dp(4f) })
+            }
+        } else if (rawEnglish.isNotEmpty()) {
+            val chip = M3Views.text(this, rawEnglish, 15.5f, textInk).apply {
+                typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                setPadding(dp(10f), dp(5f), dp(10f), dp(5f))
+            }
+            bunsetsuRow.addView(chip)
         } else {
             segments.forEachIndexed { idx, seg ->
                 val isSel = selectedIdx == idx
@@ -615,10 +1045,7 @@ class PantaInputMethodService : InputMethodService(), FitBoardView.KeyListener {
                 ).apply {
                     typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
                     setPadding(dp(9f), dp(5f), dp(9f), dp(5f))
-                    if (isSel) {
-                        val acc = if (glassOn) GlassStore.readLook(this@PantaInputMethodService).accent else c.primaryContainer
-                        background = roundBg(acc, 12f)
-                    }
+                    if (isSel) background = roundBg(accent, 12f)
                     setOnClickListener {
                         selectedIdx = if (isSel) null else idx
                         showGhostList = false
@@ -630,7 +1057,6 @@ class PantaInputMethodService : InputMethodService(), FitBoardView.KeyListener {
                 if (idx < segments.lastIndex) {
                     bunsetsuRow.addView(View(this).apply {
                         setBackgroundColor(Palette.mix(mutedInk, Color.TRANSPARENT, 0.35f))
-                        setPadding(dp(4f), 0, dp(4f), 0)
                         setOnClickListener {
                             val merged = segments[idx].read + segments[idx + 1].read
                             segments[idx] = Segment(merged, engine.getCandidates(merged).first())
@@ -676,8 +1102,27 @@ class PantaInputMethodService : InputMethodService(), FitBoardView.KeyListener {
 
         val sel = selectedIdx
         val hasSel = sel != null && sel in segments.indices
+        shrinkBtn.visibility = if (hasSel && segments[sel!!].read.length > 1) View.VISIBLE else View.GONE
+        extendBtn.visibility = if (hasSel && sel!! < segments.lastIndex) View.VISIBLE else View.GONE
+        splitBtn.visibility = if (hasSel && segments[sel!!].read.length > 1) View.VISIBLE else View.GONE
+
+        val geminiReady = !isPasswordField && GeminiStore.isReady(this)
+        aiBtn.visibility = if (composing && !isPasswordField) View.VISIBLE else View.GONE
+        aiBtn.background = roundBg(
+            if (aiLoading) c.primaryContainer else if (geminiReady) c.surfaceHighest else Color.TRANSPARENT,
+            12f
+        )
+        aiIcon.setImageDrawable(
+            LucideIcon(
+                LucideIcon.SPARKLES,
+                if (aiLoading) c.onPrimaryContainer else if (geminiReady) c.primary else mutedInk
+            )
+        )
+        aiBtn.alpha = if (aiLoading) 0.65f else 1f
+
+        actionBtn.visibility = if (composing) View.VISIBLE else View.GONE
         actionBtn.background = roundBg(
-            if (hasSel) (if (glassOn) GlassStore.readLook(this).accent else c.primaryContainer) else c.primary,
+            if (hasSel) accent else c.primary,
             12f
         )
         actionIcon.setImageDrawable(
@@ -686,30 +1131,43 @@ class PantaInputMethodService : InputMethodService(), FitBoardView.KeyListener {
                 if (hasSel) (if (glassOn) Color.WHITE else c.onPrimaryContainer) else c.onPrimary
             )
         )
-        splitBtn.visibility = if (hasSel && segments[sel!!].read.length > 1) View.VISIBLE else View.GONE
 
-        // Candidate bar visibility obeys hideCandidatesUntilFocus setting
-        val showCandBar = showGhostList || hasSel || !engine.hideCandidatesUntilFocus
+        // Candidate bar visibility obeys hideCandidatesUntilFocus setting (always shown for English fix / ghost list)
+        val enFix = if (rawEnglish.isNotEmpty()) engine.suggestEnglishFix(rawEnglish) else null
+        val showCandBar = showGhostList || hasSel || enFix != null || !engine.hideCandidatesUntilFocus
         candidateWrap.visibility = if (showCandBar && FitBridge.host() == null) View.VISIBLE else View.GONE
         candidateRow.removeAllViews()
 
-        if (showGhostList && ghostHits.isNotEmpty()) {
+        if (rawEnglish.isNotEmpty()) {
+            if (enFix != null && enFix != rawEnglish) {
+                addCandChip(enFix, true) {
+                    currentInputConnection?.commitText("$enFix ", 1)
+                    clearComposingState()
+                    renderBars()
+                }
+            }
+            addCandChip(rawEnglish, false) {
+                currentInputConnection?.commitText("$rawEnglish ", 1)
+                clearComposingState()
+                renderBars()
+            }
+        } else if (showGhostList && ghostHits.isNotEmpty()) {
             ghostHits.forEach { item ->
                 addCandChip(item.full, false) { acceptGhost(item, true) }
             }
         } else if (sel != null && sel in segments.indices) {
-            val read = segments[sel].read
-            engine.getCandidates(read).forEach { cand ->
-                addCandChip(cand, engine.isUserWord(read, cand)) {
-                    segments[sel].text = cand
-                    engine.recordChoice(read, cand)
+            val seg = segments[sel]
+            engine.getCandidates(seg.read, seg.alts).forEach { cand ->
+                addCandChip(cand, engine.isUserWord(seg.read, cand)) {
+                    seg.text = cand
+                    engine.recordChoice(seg.read, cand)
                     updateComposing()
                     renderBars()
                 }
             }
         } else if (segments.isNotEmpty()) {
             val last = segments.last()
-            engine.getCandidates(last.read).forEach { cand ->
+            engine.getCandidates(last.read, last.alts).forEach { cand ->
                 addCandChip(cand, engine.isUserWord(last.read, cand)) {
                     last.text = cand
                     engine.recordChoice(last.read, cand)
@@ -720,72 +1178,117 @@ class PantaInputMethodService : InputMethodService(), FitBoardView.KeyListener {
         }
     }
 
-    private fun addCandChip(label: String, isUser: Boolean, onTap: () -> Unit) {
-        val chip = M3Views.text(this, label, 13.5f, if (isUser) c.onPrimaryContainer else c.onSurface).apply {
-            background = roundBg(if (isUser) c.primaryContainer else c.surface, 16f)
+    private fun addCandChip(label: String, highlight: Boolean, onTap: () -> Unit) {
+        val chip = M3Views.text(this, label, 13.5f, if (highlight) c.onPrimaryContainer else c.onSurface).apply {
+            background = roundBg(if (highlight) c.primaryContainer else c.surface, 16f)
             setPadding(dp(12f), dp(5f), dp(12f), dp(5f))
             setOnClickListener { onTap() }
         }
         candidateRow.addView(chip, LinearLayout.LayoutParams(-2, -2).apply { marginEnd = dp(6f) })
     }
 
-    // ---------- Alt boards: QWERTY / Numbers / Emoji ----------
+    // ---------- Alt boards: ROMAJI / EN (Alphabet) / Numbers / Emoji ----------
 
     private fun renderAltBoard() {
         altBoard.removeAllViews()
         when (mode) {
-            KbMode.QWERTY -> buildQwertyRows()
+            KbMode.ROMAJI -> buildQwertyRows(isEnglish = false)
+            KbMode.EN -> buildQwertyRows(isEnglish = true)
             KbMode.NUM -> buildNumRows()
             KbMode.EMOJI -> buildEmojiRows()
             KbMode.KANA_12 -> {}
         }
     }
 
-    private fun buildQwertyRows() {
+    private fun buildQwertyRows(isEnglish: Boolean) {
         val rows = listOf(
-            listOf("q","w","e","r","t","y","u","i","o","p"),
-            listOf("a","s","d","f","g","h","j","k","l","-"),
-            listOf("SHIFT","z","x","c","v","b","n","m","BS"),
-            listOf("KANA","NUM",",","SPACE",".","RET")
+            listOf("q", "w", "e", "r", "t", "y", "u", "i", "o", "p"),
+            if (isEnglish) listOf("a", "s", "d", "f", "g", "h", "j", "k", "l", "'")
+            else listOf("a", "s", "d", "f", "g", "h", "j", "k", "l", "-"),
+            listOf("SHIFT", "z", "x", "c", "v", "b", "n", "m", "BS"),
+            if (isEnglish) listOf("KANA", "ROMAJI", "NUM", "SPACE", ".", "RET")
+            else listOf("KANA", "EN", "NUM", "SPACE", ".", "RET")
         )
         rows.forEach { row ->
             val r = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
             row.forEach { k ->
-                val fn = k in listOf("SHIFT","BS","KANA","NUM","SPACE","RET")
-                val label = when (k) {
-                    "SHIFT" -> if (qwertyShifted) "⬆" else "⇧"
-                    "BS" -> "⌫"
-                    "KANA" -> "あ"
-                    "NUM" -> "?123"
-                    "SPACE" -> "空白"
-                    "RET" -> "改行"
-                    else -> if (qwertyShifted) k.uppercase() else k
-                }
+                val fn = k in listOf("SHIFT", "BS", "KANA", "ROMAJI", "EN", "NUM", "SPACE", "RET")
                 val weight = when (k) {
-                    "SPACE" -> 3.6f
-                    "SHIFT", "BS", "KANA", "NUM", "RET" -> 1.35f
+                    "SPACE" -> 3.0f
+                    "RET" -> 1.35f
+                    "SHIFT", "BS", "NUM" -> 1.25f
+                    "KANA", "EN", "ROMAJI" -> 1.0f
+                    "." -> 0.85f
                     else -> 1f
                 }
-                val b = M3Views.text(this, label, if (fn) 13f else 17f,
-                    if (k == "RET") c.onPrimaryContainer else c.onSurface).apply {
-                    gravity = Gravity.CENTER
-                    background = roundBg(
-                        if (k == "RET") c.primaryContainer else if (fn) c.surfaceHighest else c.surface,
-                        if (k == "RET" || k == "SPACE") 20f else 8f
-                    )
-                    setOnClickListener {
-                        when (k) {
-                            "SHIFT" -> { qwertyShifted = !qwertyShifted; renderAltBoard() }
-                            "BS" -> backspace()
-                            "KANA" -> { mode = KbMode.KANA_12; showBoardMode() }
-                            "NUM" -> { mode = KbMode.NUM; showBoardMode() }
-                            "SPACE" -> handleConvertOrSpace()
-                            "RET" -> handleEnter()
-                            else -> appendRomaji(k)
+                val view: View = when (k) {
+                    "SHIFT" -> {
+                        val active = shiftState != ShiftState.OFF
+                        FrameLayout(this).apply {
+                            background = roundBg(
+                                if (shiftState == ShiftState.CAPS) c.primary else if (active) c.primaryContainer else c.surfaceHighest,
+                                10f
+                            )
+                            addView(ImageView(this@PantaInputMethodService).apply {
+                                setImageDrawable(
+                                    LucideIcon(
+                                        LucideIcon.ARROW_BIG_UP,
+                                        if (shiftState == ShiftState.CAPS) c.onPrimary else if (active) c.onPrimaryContainer else c.onSurface
+                                    )
+                                )
+                            }, FrameLayout.LayoutParams(dp(19f), dp(19f), Gravity.CENTER))
+                            if (shiftState == ShiftState.CAPS) {
+                                addView(View(this@PantaInputMethodService).apply {
+                                    background = roundBg(c.onPrimary, 2f)
+                                }, FrameLayout.LayoutParams(dp(12f), dp(2.5f), Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply {
+                                    bottomMargin = dp(6f)
+                                })
+                            }
+                            setOnClickListener { handleShiftTap() }
+                        }
+                    }
+                    "BS" -> FrameLayout(this).apply {
+                        background = roundBg(c.surfaceHighest, 10f)
+                        addView(ImageView(this@PantaInputMethodService).apply {
+                            setImageResource(R.drawable.ic_lucide_backspace)
+                            setColorFilter(c.onSurface)
+                        }, FrameLayout.LayoutParams(dp(20f), dp(20f), Gravity.CENTER))
+                        setOnClickListener { backspace() }
+                    }
+                    else -> {
+                        val label = when (k) {
+                            "KANA" -> "あ"
+                            "ROMAJI" -> "ロ"
+                            "EN" -> "ABC"
+                            "NUM" -> "123"
+                            "SPACE" -> if (isEnglish) "English" else "ローマ字"
+                            "RET" -> "改行"
+                            else -> if (shiftState != ShiftState.OFF) k.uppercase() else k
+                        }
+                        M3Views.text(
+                            this, label, if (fn) 13f else 17.5f,
+                            if (k == "RET") c.onPrimaryContainer else c.onSurface
+                        ).apply {
+                            gravity = Gravity.CENTER
+                            background = roundBg(
+                                if (k == "RET") c.primaryContainer else if (fn) c.surfaceHighest else c.surface,
+                                if (k == "RET" || k == "SPACE") 20f else 8f
+                            )
+                            setOnClickListener {
+                                when (k) {
+                                    "KANA" -> switchMode(KbMode.KANA_12)
+                                    "ROMAJI" -> switchMode(KbMode.ROMAJI)
+                                    "EN" -> switchMode(KbMode.EN)
+                                    "NUM" -> switchMode(KbMode.NUM)
+                                    "SPACE" -> handleConvertOrSpace()
+                                    "RET" -> handleEnter()
+                                    else -> if (isEnglish) appendEnglish(k) else appendRomaji(k)
+                                }
+                            }
                         }
                     }
                 }
-                r.addView(b, LinearLayout.LayoutParams(0, -1, weight).apply {
+                r.addView(view, LinearLayout.LayoutParams(0, -1, weight).apply {
                     setMargins(dp(2.5f), dp(3f), dp(2.5f), dp(3f))
                 })
             }
@@ -795,30 +1298,46 @@ class PantaInputMethodService : InputMethodService(), FitBoardView.KeyListener {
 
     private fun buildNumRows() {
         val rows = listOf(
-            listOf("1","2","3","-","BS"),
-            listOf("4","5","6","/","@"),
-            listOf("7","8","9","(",")"),
-            listOf("あ","0",".","!","改行")
+            listOf("1", "2", "3", "-", "_", "BS"),
+            listOf("4", "5", "6", "/", "@", ":"),
+            listOf("7", "8", "9", "(", ")", "?"),
+            listOf("あ", "ABC", "0", ".", ",", "改行")
         )
         rows.forEach { row ->
             val r = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
             row.forEach { k ->
-                val fn = k in listOf("BS","あ","改行")
-                val b = M3Views.text(this, if (k == "BS") "⌫" else k, if (fn) 14f else 18f,
-                    if (k == "改行") c.onPrimaryContainer else c.onSurface).apply {
-                    gravity = Gravity.CENTER
-                    background = roundBg(if (k == "改行") c.primaryContainer else if (fn) c.surfaceHighest else c.surface, 10f)
-                    setOnClickListener {
-                        when (k) {
-                            "BS" -> backspace()
-                            "あ" -> { mode = KbMode.KANA_12; showBoardMode() }
-                            "改行" -> handleEnter()
-                            else -> currentInputConnection?.commitText(k, 1)
+                val fn = k in listOf("BS", "あ", "ABC", "改行")
+                val view: View = if (k == "BS") {
+                    FrameLayout(this).apply {
+                        background = roundBg(c.surfaceHighest, 10f)
+                        addView(ImageView(this@PantaInputMethodService).apply {
+                            setImageResource(R.drawable.ic_lucide_backspace)
+                            setColorFilter(c.onSurface)
+                        }, FrameLayout.LayoutParams(dp(20f), dp(20f), Gravity.CENTER))
+                        setOnClickListener { backspace() }
+                    }
+                } else {
+                    M3Views.text(
+                        this, k, if (fn) 13.5f else 17f,
+                        if (k == "改行") c.onPrimaryContainer else c.onSurface
+                    ).apply {
+                        gravity = Gravity.CENTER
+                        background = roundBg(
+                            if (k == "改行") c.primaryContainer else if (fn) c.surfaceHighest else c.surface,
+                            if (k == "改行") 20f else 10f
+                        )
+                        setOnClickListener {
+                            when (k) {
+                                "あ" -> switchMode(KbMode.KANA_12)
+                                "ABC" -> switchMode(KbMode.EN)
+                                "改行" -> handleEnter()
+                                else -> currentInputConnection?.commitText(k, 1)
+                            }
                         }
                     }
                 }
-                r.addView(b, LinearLayout.LayoutParams(0, -1, 1f).apply {
-                    setMargins(dp(3f), dp(3f), dp(3f), dp(3f))
+                r.addView(view, LinearLayout.LayoutParams(0, -1, 1f).apply {
+                    setMargins(dp(2.5f), dp(3f), dp(2.5f), dp(3f))
                 })
             }
             altBoard.addView(r, LinearLayout.LayoutParams(-1, 0, 1f))
@@ -827,28 +1346,39 @@ class PantaInputMethodService : InputMethodService(), FitBoardView.KeyListener {
 
     private fun buildEmojiRows() {
         val rows = listOf(
-            listOf("「","」","（","）","【","】","〜","…"),
-            listOf("、","。","！","？","・","：","；","ー"),
-            listOf("※","★","☆","○","●","◎","→","←"),
-            listOf("あ","ABC","123","⌫")
+            listOf("「", "」", "（", "）", "【", "】", "〜", "…"),
+            listOf("、", "。", "！", "？", "・", "：", "；", "ー"),
+            listOf("※", "★", "☆", "○", "●", "◎", "→", "←"),
+            listOf("あ", "ロ", "ABC", "123", "BS")
         )
         rows.forEachIndexed { rIdx, row ->
             val r = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
             row.forEach { k ->
-                val b = M3Views.text(this, k, 15f, c.onSurface).apply {
-                    gravity = Gravity.CENTER
-                    background = roundBg(if (rIdx == 3) c.surfaceHighest else c.surface, 10f)
-                    setOnClickListener {
-                        when (k) {
-                            "あ" -> { mode = KbMode.KANA_12; showBoardMode() }
-                            "ABC" -> { mode = KbMode.QWERTY; showBoardMode() }
-                            "123" -> { mode = KbMode.NUM; showBoardMode() }
-                            "⌫" -> backspace()
-                            else -> onKanaText(k)
+                val view: View = if (k == "BS") {
+                    FrameLayout(this).apply {
+                        background = roundBg(c.surfaceHighest, 10f)
+                        addView(ImageView(this@PantaInputMethodService).apply {
+                            setImageResource(R.drawable.ic_lucide_backspace)
+                            setColorFilter(c.onSurface)
+                        }, FrameLayout.LayoutParams(dp(19f), dp(19f), Gravity.CENTER))
+                        setOnClickListener { backspace() }
+                    }
+                } else {
+                    M3Views.text(this, k, 14.5f, c.onSurface).apply {
+                        gravity = Gravity.CENTER
+                        background = roundBg(if (rIdx == 3) c.surfaceHighest else c.surface, 10f)
+                        setOnClickListener {
+                            when (k) {
+                                "あ" -> switchMode(KbMode.KANA_12)
+                                "ロ" -> switchMode(KbMode.ROMAJI)
+                                "ABC" -> switchMode(KbMode.EN)
+                                "123" -> switchMode(KbMode.NUM)
+                                else -> onKanaText(k)
+                            }
                         }
                     }
                 }
-                r.addView(b, LinearLayout.LayoutParams(0, -1, 1f).apply {
+                r.addView(view, LinearLayout.LayoutParams(0, -1, 1f).apply {
                     setMargins(dp(2.5f), dp(3f), dp(2.5f), dp(3f))
                 })
             }
@@ -884,7 +1414,6 @@ class PantaInputMethodService : InputMethodService(), FitBoardView.KeyListener {
     /** Floating 5-character flick cross-popup bubble matching Gboard / Panta-Morphe. */
     private class FlickBubbleView(ctx: Context) : View(ctx) {
         private val p = Paint(Paint.ANTI_ALIAS_FLAG)
-        private val rect = RectF()
         private var keyIndex = 0
         private var activeDir = -1
         private var palette = Palette(ctx)

@@ -46,6 +46,8 @@ class SettingsActivity : Activity() {
     private lateinit var engine: PantaEngine
     private lateinit var fitSummary: TextView
     private lateinit var wordSummary: TextView
+    private lateinit var geminiKeySummary: TextView
+    private lateinit var geminiModelSummary: TextView
     private lateinit var glassGallery: LinearLayout
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -113,7 +115,7 @@ class SettingsActivity : Activity() {
             setPadding(dp(24f), dp(26f), dp(24f), dp(6f))
         }
         list.addView(large)
-        list.addView(M3Views.text(this, "Panta Keyboard・完全オフライン動作（INTERNET 権限なし）", 12.5f, c.onSurfaceVariant).apply {
+        list.addView(M3Views.text(this, "Panta Keyboard・基本オフライン（Gemini 有効時のみ変換中テキストを送信）", 12.5f, c.onSurfaceVariant).apply {
             setPadding(dp(24f), 0, dp(24f), dp(18f))
         })
 
@@ -134,7 +136,7 @@ class SettingsActivity : Activity() {
         list.addView(M3Views.groupRow(
             this, c,
             "1. キーボードを有効にする",
-            "システム設定で Panta Keyboard をオンにします（OS 標準の警告画面が出ますが、本アプリは外部通信を行いません）",
+            "システム設定で Panta Keyboard をオンにします（パスワード欄は送信・学習されません）",
             true, false, chevron()
         ) { startActivity(Intent(Settings.ACTION_INPUT_METHOD_SETTINGS)) }, M3Views.rowParams(this, true))
 
@@ -147,6 +149,46 @@ class SettingsActivity : Activity() {
             val imm = getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager
             imm.showInputMethodPicker()
         }, M3Views.rowParams(this, false))
+
+        // Section: Gemini AI (typo correction & context-aware conversion)
+        list.addView(M3Views.sectionHeader(this, c, "Gemini AI（打ち間違い訂正・文脈変換）"))
+        val geminiSw = M3Views.M3Switch(this, c, GeminiStore.isEnabled(this)).apply {
+            setOnChange { GeminiStore.setEnabled(this@SettingsActivity, it) }
+        }
+        list.addView(M3Views.groupRow(
+            this, c,
+            "Gemini AI を使う",
+            "変換バーの星アイコンや自動停止時に、打ち間違い訂正と文節変換を行います",
+            true, false, geminiSw
+        ) { geminiSw.toggle() }, M3Views.rowParams(this, true))
+
+        val geminiKeyRow = M3Views.groupRow(
+            this, c,
+            "Gemini API キー",
+            "",
+            false, false, chevron()
+        ) { showGeminiKeyDialog() }
+        geminiKeySummary = geminiKeyRow.tag as TextView
+        list.addView(geminiKeyRow, M3Views.rowParams(this, false))
+
+        val geminiModelRow = M3Views.groupRow(
+            this, c,
+            "使用モデル",
+            "",
+            false, false, chevron()
+        ) { showGeminiModelDialog() }
+        geminiModelSummary = geminiModelRow.tag as TextView
+        list.addView(geminiModelRow, M3Views.rowParams(this, false))
+
+        val geminiAutoSw = M3Views.M3Switch(this, c, GeminiStore.isAutoConvertEnabled(this)).apply {
+            setOnChange { GeminiStore.setAutoConvertEnabled(this@SettingsActivity, it) }
+        }
+        list.addView(M3Views.groupRow(
+            this, c,
+            "入力が一息ついたら自動で訂正・変換",
+            "オフにすると変換バーの AI ボタンをタップしたときだけ通信します（パスワード欄は常に除外）",
+            false, true, geminiAutoSw
+        ) { geminiAutoSw.toggle() }, M3Views.rowParams(this, false))
 
         // Section: 12-key Shape (MAIN Panta-Morphe feature!)
         list.addView(M3Views.sectionHeader(this, c, "12キーの形"))
@@ -210,8 +252,8 @@ class SettingsActivity : Activity() {
         }
         list.addView(M3Views.groupRow(
             this, c,
-            "打ち間違いを自動で直す（実験的機能）",
-            "QWERTY ローマ字入力で打つ手が止まると自動補正します（例: dekirkoto → できること）",
+            "打ち間違いを自動で直す",
+            "12キーのフリック誤り・QWERTY ローマ字・英単語を自動で整えます（Gemini 設定時は文脈も考慮）",
             true, false, typoSw
         ) { typoSw.toggle() }, M3Views.rowParams(this, true))
 
@@ -252,7 +294,7 @@ class SettingsActivity : Activity() {
 
         list.addView(M3Views.text(
             this,
-            "本アプリは Panta-Morphe の「12キーの形（Voronoi セル・59/12回計測・ドラッグ調整）」「液体ガラス」「Material 3 Expressive UI」「Lucide アイコン」を単独 Android IME として移植したものです。\n※ Mozkey / Zenz / Sumire のネイティブ AI エンジン（libmozkey.so・zenz.gguf・libsumire.so）は Gboard 本体の内部クラスに結合して動作する仕様のため、本アプリでは端末内の変換辞書・学習履歴・ローマ字補正エンジンで動作します。",
+            "本アプリは Panta-Morphe の「12キーの形」「液体ガラス」「Material 3 Expressive UI」「Lucide アイコン」を単独 Android IME として移植し、SKK-JISYO.ML（GPL-2.0 / 約4.5万語）＋ Viterbi DP 文節分割・英語直接入力モード・Gemini AI 訂正＆文脈変換を追加したものです。\n※ API キーは Android Keystore（AES-GCM）で端末内に暗号化保存され、パスワード欄・PIN 欄の入力内容は外部に送信されません。",
             11.5f,
             c.onSurfaceVariant
         ).apply {
@@ -273,12 +315,123 @@ class SettingsActivity : Activity() {
         val cur = FitLayouts.load(this).current()
         fitSummary.text = if (fitOn) "オン・${cur.name}（タップして計測・調整）" else "オフ・${cur.name}（タップして計測・調整）"
 
+        val hasKey = GeminiStore.hasApiKey(this)
+        geminiKeySummary.text = if (hasKey) {
+            "設定済み（${GeminiStore.maskedKeyHint(this)}）・タップして編集／テスト"
+        } else {
+            "未設定（タップして Google AI Studio の API キーを入力）"
+        }
+        val m = GeminiStore.model(this)
+        val presetLabel = GeminiStore.PRESET_MODELS.firstOrNull { it.first == m }?.second
+        geminiModelSummary.text = presetLabel ?: m
+
         val n = engine.userWords.size
         wordSummary.text = if (n == 0) {
             "登録した単語はまだありません。文節を選んで右の本ボタンから登録できます"
         } else {
             "$n 語（タップして確認・追加・削除）"
         }
+    }
+
+    private fun showGeminiKeyDialog() {
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20f), dp(12f), dp(20f), dp(4f))
+        }
+        val desc = M3Views.text(
+            this,
+            "Google AI Studio の Gemini API キーを入力してください。Android Keystore（AES-GCM）で端末内に暗号化保存します。",
+            12.5f,
+            c.onSurfaceVariant
+        )
+        box.addView(desc)
+        val input = EditText(this).apply {
+            hint = if (GeminiStore.hasApiKey(this@SettingsActivity)) "新しいキーで上書き（空欄なら変更なし）" else "AIza..."
+            inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
+            setSingleLine(true)
+        }
+        box.addView(input, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10f) })
+        val statusText = M3Views.text(this, "", 12f, c.primary).apply {
+            setPadding(0, dp(8f), 0, 0)
+        }
+        box.addView(statusText)
+
+        val dlg = AlertDialog.Builder(this)
+            .setTitle("Gemini API キー")
+            .setView(box)
+            .setNegativeButton("キャンセル", null)
+            .setNeutralButton("接続テスト", null)
+            .setPositiveButton("保存") { _, _ ->
+                val raw = input.text.toString().trim()
+                if (raw.isNotEmpty()) {
+                    GeminiStore.saveApiKey(this, raw)
+                }
+                refreshSummaries()
+            }
+            .create()
+
+        dlg.setOnShowListener {
+            dlg.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener {
+                val candidate = input.text.toString().trim().ifEmpty { GeminiStore.getApiKey(this) }
+                statusText.setTextColor(c.onSurfaceVariant)
+                statusText.text = "接続確認中..."
+                GeminiClient.testConnection(candidate, GeminiStore.model(this)) { ok, msg ->
+                    statusText.setTextColor(if (ok) c.primary else 0xFFD93025.toInt())
+                    statusText.text = msg
+                }
+            }
+            if (GeminiStore.hasApiKey(this)) {
+                val clearBtn = M3Views.text(this, "保存済みキーを削除", 12.5f, 0xFFD93025.toInt()).apply {
+                    setPadding(0, dp(10f), 0, dp(4f))
+                    setOnClickListener {
+                        GeminiStore.saveApiKey(this@SettingsActivity, "")
+                        refreshSummaries()
+                        dlg.dismiss()
+                    }
+                }
+                box.addView(clearBtn)
+            }
+        }
+        dlg.show()
+    }
+
+    private fun showGeminiModelDialog() {
+        val items = GeminiStore.PRESET_MODELS.map { it.second }.toMutableList().apply {
+            add("カスタムモデル ID を入力...")
+        }.toTypedArray()
+        val curModel = GeminiStore.model(this)
+        val checked = GeminiStore.PRESET_MODELS.indexOfFirst { it.first == curModel }
+        AlertDialog.Builder(this)
+            .setTitle("Gemini モデルを選択")
+            .setSingleChoiceItems(items, checked) { dlg, which ->
+                if (which in GeminiStore.PRESET_MODELS.indices) {
+                    GeminiStore.setModel(this, GeminiStore.PRESET_MODELS[which].first)
+                    refreshSummaries()
+                    dlg.dismiss()
+                } else {
+                    dlg.dismiss()
+                    val input = EditText(this).apply {
+                        setText(curModel)
+                        hint = "例: gemini-3.5-flash-lite"
+                        setSingleLine(true)
+                    }
+                    val pad = FrameLayout(this).apply {
+                        setPadding(dp(20f), dp(10f), dp(20f), 0)
+                        addView(input)
+                    }
+                    AlertDialog.Builder(this)
+                        .setTitle("カスタムモデル ID")
+                        .setView(pad)
+                        .setNegativeButton("キャンセル", null)
+                        .setPositiveButton("保存") { _, _ ->
+                            GeminiStore.setModel(this, input.text.toString())
+                            refreshSummaries()
+                        }
+                        .show()
+                }
+            }
+            .setNegativeButton("閉じる", null)
+            .show()
     }
 
     private fun fillGlassGallery() {

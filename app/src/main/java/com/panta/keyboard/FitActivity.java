@@ -39,7 +39,7 @@ import java.util.Locale;
 public final class FitActivity extends Activity implements FitBridge.Host {
     private static final String ADJUST = "adjust", FLICKS = "flicks";
     private static final int MEASURING = 0, DONE = 1, ADJUSTING = 2;
-    private static final String[] OTHERS = {"元に戻す", "◀", "☺記", "あa1", "削除", "▶", "変換", "改行"};
+    private static final String[] OTHERS = {"元に戻す", "◀", "記号", "あa1", "削除", "▶", "変換", "改行"};
 
     static Intent measuring(Context ctx, boolean flicks) {
         return new Intent(ctx, FitActivity.class).putExtra(FLICKS, flicks);

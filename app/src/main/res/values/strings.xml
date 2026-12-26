@@ -2,5 +2,5 @@
 <resources>
     <string name="app_name">Panta Keyboard</string>
     <string name="ime_name">Panta Keyboard（日本語）</string>
-    <string name="subtype_ja">日本語（12キー / ローマ字）</string>
+    <string name="subtype_ja">日本語・英語（12キー / ローマ字 / ABC）</string>
 </resources>

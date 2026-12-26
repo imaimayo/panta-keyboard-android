@@ -30,6 +30,9 @@ final class LucideIcon extends Drawable {
     static final int CHEVRON_RIGHT = 11;  // lucide "chevron-right"
     static final int DOWNLOAD = 12;       // lucide "download"
     static final int KEYBOARD = 13;       // lucide "keyboard"
+    static final int SPARKLES = 14;       // lucide "sparkles"
+    static final int CHEVRON_LEFT = 15;   // lucide "chevron-left"
+    static final int ARROW_BIG_UP = 16;   // lucide "arrow-big-up"
 
     private final Path path = new Path();
     private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -131,6 +134,27 @@ final class LucideIcon extends Drawable {
                 path.lineTo(6.5f, 22);
                 path.arcTo(new RectF(4, 17, 9, 22), 90, 180, false);
                 path.lineTo(20, 17);
+                break;
+            case SPARKLES:
+                // Minimal 4-point sparkle + small companion dot-star inside 2..22 safe zone
+                path.moveTo(11, 3);
+                path.quadTo(11, 10, 18, 10);
+                path.quadTo(11, 10, 11, 17);
+                path.quadTo(11, 10, 4, 10);
+                path.quadTo(11, 10, 11, 3);
+                path.close();
+                path.moveTo(18.5f, 15.5f); path.lineTo(18.5f, 20.5f);
+                path.moveTo(16, 18); path.lineTo(21, 18);
+                break;
+            case CHEVRON_LEFT:
+                // m15 18-6-6 6-6
+                path.moveTo(15, 18); path.lineTo(9, 12); path.lineTo(15, 6);
+                break;
+            case ARROW_BIG_UP:
+                // M9 18v-6H5l7-7 7 7h-4v6H9z
+                path.moveTo(9, 19); path.lineTo(9, 12); path.lineTo(5, 12);
+                path.lineTo(12, 5); path.lineTo(19, 12); path.lineTo(15, 12);
+                path.lineTo(15, 19); path.close();
                 break;
             default:
                 // M20 6 9 17l-5-5
