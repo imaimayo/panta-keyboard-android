@@ -3,11 +3,12 @@
 ## Project Architecture
 - **Standalone Android IME** (`minSdk = 26`, `targetSdk = 34`, Kotlin + Java, zero heavy external SDKs — only `androidx.core:core-ktx` and `androidx.appcompat`).
 - **Offline Japanese Engine**:
-  - `JapaneseLexicon.kt` loads `app/src/main/assets/ja_dict.gz` (compiled from Google **Mozc OSS** dictionary, BSD-3-Clause / NAIST IPAdic, via `scripts/build_dict.py`: ~85k cost-ranked readings + ~4.8k verb/adjective stems).
-  - Core everyday nouns, demonstratives (`これ/それ/ここ/そこ/いつ/どう/そう/はい`), modern katakana, greetings, and high-frequency verbs/adjectives take priority over raw dictionary ordering (fixing slang/homophone quirks like `ちゅう=厨` or `みち=満ち`).
-  - Uses cost-driven Viterbi/DP minimum-cost segmentation (`segPen = 3800`) with category transition penalties so single-char particles (`は/が/を/に/で/の/と/も/へ/や/か`) never shatter unknown words or word starts.
+  - `JapaneseLexicon.kt` loads `app/src/main/assets/ja_dict.gz` (`PBD1` flat little-endian binary format compiled from Google **Mozc OSS** dictionary, BSD-3-Clause / NAIST IPAdic, via `scripts/build_dict.py`: ~127.5k standalone-ranked readings, ~172.4k candidates, ~4.7k verb/adjective stems) into primitive arrays + UTF-16 `CharArray` pools with zero-allocation binary search and an `onLoaded` callback (so `PantaInputMethodService` immediately re-segments once loaded).
+  - `scripts/build_dict.py` strips un-standalone Mozc conjugation fragments (`未然形`/`ガル接続`/`文語`/`仮定形` etc.), ranks `名詞,一般` ahead of `非自立`/`固有名詞(人名/組織/地域)`/`連用形`/`感動詞`/`接尾`, and mildly favors kanji/katakana over raw hiragana so everyday nouns (`太陽`/`空`/`海`/`山`/`花`/`星`/`雪`/`写真`/`カレー`/`晩ごはん` etc.) surface first.
+  - Core everyday nouns, demonstratives (`これ/それ/ここ/そこ/いつ/どう/そう/はい`), modern katakana, greetings, and irregular/high-frequency verbs (`くる`/`する`/`でる`) take priority over raw dictionary ordering.
+  - Uses cost-driven Viterbi/DP minimum-cost segmentation (`segPen = 3800`) with first-character-indexed inflections and category transition penalties so single-char particles (`は/が/を/に/で/の/と/も/へ/や/か`) never shatter unknown words or word starts. Never call `lookupCandidates()` inside the DP loop.
   - Keep `Cat.UNKNOWN` segments in original hiragana during DP backtracking and never emit auto-generated katakana ahead of hiragana (otherwise mid-typed words turn into katakana while typing).
-  - Never revert to greedy left-to-right longest-prefix matching or unranked SKK ordering.
+  - Never revert to greedy left-to-right longest-prefix matching, unranked SKK ordering, or text-parsed `HashMap` dict loading.
 - **Gemini AI Integration (`GeminiStore.kt`, `GeminiClient.kt`)**:
   - Default model: `gemini-3.5-flash-lite` (selectable presets + custom model ID).
   - Gemini 3.5+ REST rules: do **NOT** send deprecated `temperature`, `top_p`, `top_k`, or `candidate_count`; use `generationConfig.thinkingConfig.thinkingLevel = "minimal"` for Gemini 3+/4+/Helium models; send API key via `x-goog-api-key` header (never URL query params).
@@ -17,6 +18,7 @@
 - **Input Modes (Gboard-standard button positions & proportions)**:
   - `KANA_12` (Voronoi 12-key `FitBoardView`, default shape `標準` / `sample0`), `EN_12` (Voronoi 12-key English alphabet flick reusing user's calibrated key positions & flick angles, `FitShape.EN_ROWS`), `ROMAJI` / `EN` (Gboard 10-unit QWERTY: centered 9-key home row, Shift/BS `1.5`, bottom `?123 | , | lang | Space | . | Enter`), `NUM` (Gboard JP 5×4 12-key numpad `0.9/1.2/1.2/1.2/0.9`), `SYM_QWERTY` (Gboard QWERTY `?123` numbers+symbols), `EMOJI` (symbols).
   - `FitBoardView` key `15` (`あa1` / `a1あ`) cycles `KANA_12` → `EN_12` → `NUM` (`1あa` returns to `KANA_12`).
+  - `FitBoardView` key `9` (`FitShape.SMALL`) in kana mode MUST route tap (`-100` cycle), left (`-103` dakuten), up (`-104` small kana), right (`-105` handakuten), and ignore down — never fall through to `FitShape.ROWS[9]` literals (`小`/`゛`/`゜`/`　`).
   - Alphabet input defaults to `EN_12` (12-key English flick) for email/URL/password fields (`onStartInputView`) and the `ROMAJI` language switch key; `EN` (QWERTY) remains accessible via `ABC`.
   - In `stripCard`, keep `shrinkBtn` (`<`), `extendBtn` (`>`), `splitBtn`, and `aiBtn` in fixed slots while composing (`View.INVISIBLE` / `alpha = 0.28f` when unavailable — never `View.GONE` per segment).
   - `EN_12` key `9` (`a/A`) toggles the last character's case while composing (or Shift when empty), and flick UP toggles Shift/Caps anytime.

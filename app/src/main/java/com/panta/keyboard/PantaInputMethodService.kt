@@ -142,10 +142,19 @@ class PantaInputMethodService : InputMethodService(), FitBoardView.KeyListener {
         }
     }
 
+    private val dictLoadedListener: () -> Unit = {
+        handler.post {
+            if (::rootFrame.isInitialized && rawKana.isNotEmpty() && rawEnglish.isEmpty()) {
+                updateSegments(scheduleAi = false)
+            }
+        }
+    }
+
     override fun onCreate() {
         super.onCreate()
         engine = PantaEngine(this)
         c = Palette(this)
+        JapaneseLexicon.addOnLoadedListener(dictLoadedListener)
         FitBridge.registerListener(fitListener)
         GlassStore.registerListener {
             handler.post {
@@ -161,6 +170,7 @@ class PantaInputMethodService : InputMethodService(), FitBoardView.KeyListener {
     override fun onDestroy() {
         cancelTimersAndAi()
         dismissFlickPopup()
+        JapaneseLexicon.removeOnLoadedListener(dictLoadedListener)
         FitBridge.unregisterListener(fitListener)
         GlassStore.registerListener(null)
         super.onDestroy()
@@ -476,9 +486,12 @@ class PantaInputMethodService : InputMethodService(), FitBoardView.KeyListener {
 
     override fun onSpecialKey(keyIndex: Int) {
         when (keyIndex) {
-            -100 -> applyDakuten()
+            -100 -> applyKanaMod(engine.dakutenMap)
             -101 -> toggleEnglishLastCharOrShift()
             -102 -> handleShiftTap()
+            -103 -> applyKanaMod(engine.dakutenOnlyMap)
+            -104 -> applyKanaMod(engine.smallOnlyMap)
+            -105 -> applyKanaMod(engine.handakutenOnlyMap)
             12 -> performUndo()
             13 -> moveCursorOrFocus(-1)
             14 -> switchMode(KbMode.EMOJI)
@@ -527,10 +540,10 @@ class PantaInputMethodService : InputMethodService(), FitBoardView.KeyListener {
 
     // ---------- Input logic ----------
 
-    private fun applyDakuten() {
+    private fun applyKanaMod(map: Map<String, String>) {
         if (rawKana.isEmpty()) return
         val last = rawKana.takeLast(1)
-        val replaced = engine.dakutenMap[last] ?: return
+        val replaced = map[last] ?: return
         rawKana = rawKana.dropLast(1) + replaced
         updateSegments(scheduleAi = true)
     }

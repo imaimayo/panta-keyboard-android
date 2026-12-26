@@ -50,6 +50,9 @@ final class FitBoardView extends View {
     private final Paint subPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Path wedge = new Path();
     private final Path scratch = new Path();
+    private final Path pxPath = new Path();
+    private final android.graphics.Matrix pxMatrix = new android.graphics.Matrix();
+    private final Typeface keyTypeface = Typeface.create("sans-serif-medium", Typeface.NORMAL);
     private final RectF area = new RectF();
     private final RectF[] flat = new RectF[FitShape.KEYS];
     private final RectF scratchRect = new RectF();
@@ -511,12 +514,11 @@ final class FitBoardView extends View {
                 canvas.scale(pressScale[i], pressScale[i], cxPx, cyPx);
             }
 
-            // Build pixel-space path for glass shader or crisp drawing
-            Path pxPath = new Path(paths[i]);
-            android.graphics.Matrix m = new android.graphics.Matrix();
-            m.setScale(unit, unit);
-            m.postTranslate(area.left, area.top);
-            pxPath.transform(m);
+            // Reuse cached path & matrix for pixel-space drawing / glass shader
+            pxPath.set(paths[i]);
+            pxMatrix.setScale(unit, unit);
+            pxMatrix.postTranslate(area.left, area.top);
+            pxPath.transform(pxMatrix);
 
             if (useGlass && glassPics != null) {
                 scratchRect.set(
@@ -642,7 +644,7 @@ final class FitBoardView extends View {
             if (useEn && i == 15) label = "a1あ";
             else if (useEn && i == 18) label = "空白";
             textPaint.setColor(color);
-            textPaint.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+            textPaint.setTypeface(keyTypeface);
             textPaint.setTextSize(dp(label.length() <= 2 ? 15f : 12.5f));
             canvas.drawText(label, 0f, -(textPaint.ascent() + textPaint.descent()) / 2f, textPaint);
         } else {
@@ -657,7 +659,7 @@ final class FitBoardView extends View {
                 mainChar = upper ? rawFirst.toUpperCase(java.util.Locale.ROOT) : rawFirst;
             }
             textPaint.setColor(color);
-            textPaint.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+            textPaint.setTypeface(keyTypeface);
             textPaint.setTextSize(dp(i == FitShape.SMALL ? (useEn && shiftLevel == 2 ? 12.5f : 15.5f) : 22f));
             boolean showSub = availH > dp(42f) && i != FitShape.SMALL;
             float dy = showSub ? -dp(3f) : 0f;
@@ -806,13 +808,19 @@ final class FitBoardView extends View {
                                 keyListener.onEnglishFlickText(FitShape.enLetter(f.key, -1, shiftLevel > 0));
                             }
                         } else {
-                            if (f.dir + 1 < FitShape.ROWS[f.key].length()) {
-                                String ch = FitShape.letter(f.key, f.dir);
-                                if (f.key == FitShape.SMALL && f.dir == -1) {
-                                    keyListener.onSpecialKey(-100); // dakuten/small cycle
-                                } else {
-                                    keyListener.onKanaText(ch);
+                            if (f.key == FitShape.SMALL) {
+                                if (f.dir == -1) {
+                                    keyListener.onSpecialKey(-100); // dakuten/small/handakuten cycle
+                                } else if (f.dir == FitShape.LEFT) {
+                                    keyListener.onSpecialKey(-103); // dakuten (゛)
+                                } else if (f.dir == FitShape.UP) {
+                                    keyListener.onSpecialKey(-104); // small kana (小)
+                                } else if (f.dir == FitShape.RIGHT) {
+                                    keyListener.onSpecialKey(-105); // handakuten (゜)
                                 }
+                                // Ignore DOWN so key 9 never inserts literal "小", "゛", "゜", or "　"
+                            } else if (f.dir + 1 < FitShape.ROWS[f.key].length()) {
+                                keyListener.onKanaText(FitShape.letter(f.key, f.dir));
                             } else {
                                 keyListener.onKanaText(FitShape.letter(f.key, -1));
                             }

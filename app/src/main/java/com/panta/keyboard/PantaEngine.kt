@@ -164,6 +164,29 @@ class PantaEngine(context: Context) {
         "わ" to "ゎ", "ゎ" to "わ"
     )
 
+    val dakutenOnlyMap = mapOf(
+        "か" to "が", "が" to "か", "き" to "ぎ", "ぎ" to "き", "く" to "ぐ", "ぐ" to "く", "け" to "げ", "げ" to "け", "こ" to "ご", "ご" to "こ",
+        "さ" to "ざ", "ざ" to "さ", "し" to "じ", "じ" to "し", "す" to "ず", "ず" to "す", "せ" to "ぜ", "ぜ" to "せ", "そ" to "ぞ", "ぞ" to "そ",
+        "た" to "だ", "だ" to "た", "ち" to "ぢ", "ぢ" to "ち", "つ" to "づ", "っ" to "づ", "づ" to "つ", "て" to "で", "で" to "て", "と" to "ど", "ど" to "と",
+        "は" to "ば", "ば" to "は", "ぱ" to "ば", "ひ" to "び", "び" to "ひ", "ぴ" to "び", "ふ" to "ぶ", "ぶ" to "ふ", "ぷ" to "ぶ", "へ" to "べ", "べ" to "へ", "ぺ" to "べ", "ほ" to "ぼ", "ぼ" to "ほ", "ぽ" to "ぼ",
+        "う" to "ゔ", "ゔ" to "う"
+    )
+
+    val smallOnlyMap = mapOf(
+        "あ" to "ぁ", "ぁ" to "あ", "い" to "ぃ", "ぃ" to "い", "う" to "ぅ", "ぅ" to "う", "え" to "ぇ", "ぇ" to "え", "お" to "ぉ", "ぉ" to "お",
+        "や" to "ゃ", "ゃ" to "や", "ゆ" to "ゅ", "ゅ" to "ゆ", "よ" to "ょ", "ょ" to "よ",
+        "つ" to "っ", "っ" to "つ", "づ" to "っ", "わ" to "ゎ", "ゎ" to "わ",
+        "か" to "ヵ", "ヵ" to "か", "け" to "ヶ", "ヶ" to "け"
+    )
+
+    val handakutenOnlyMap = mapOf(
+        "は" to "ぱ", "ば" to "ぱ", "ぱ" to "は",
+        "ひ" to "ぴ", "び" to "ぴ", "ぴ" to "ひ",
+        "ふ" to "ぷ", "ぶ" to "ぷ", "ぷ" to "ふ",
+        "へ" to "ぺ", "べ" to "ぺ", "ぺ" to "へ",
+        "ほ" to "ぽ", "ぼ" to "ぽ", "ぽ" to "ほ"
+    )
+
     init {
         loadUserWords()
         loadLearning()
@@ -268,18 +291,13 @@ class PantaEngine(context: Context) {
         for (uw in userWords) {
             uMap.putIfAbsent(uw.reading, uw.word)
         }
-        val segs = JapaneseLexicon.segment(kana, uMap) { read ->
-            // Prefer learned choice or user word, else core/SKK top candidate
-            learnedOrder[read]?.firstOrNull()
-                ?: uMap[read]
-                ?: (if (autoCanonicalEnabled) canonicalEnglish[read.lowercase()] else null)
-                ?: JapaneseLexicon.lookupCandidates(read).firstOrNull()
-                ?: read
+        val learnedTop = if (learnedOrder.isEmpty()) emptyMap() else {
+            val m = HashMap<String, String>(learnedOrder.size)
+            for ((k, v) in learnedOrder) if (v.isNotEmpty()) m[k] = v[0]
+            m
         }
-        for (seg in segs) {
-            learnedOrder[seg.read]?.firstOrNull()?.let { seg.text = it }
-        }
-        return segs
+        val canon = if (autoCanonicalEnabled) canonicalEnglish else emptyMap()
+        return JapaneseLexicon.segment(kana, uMap, learnedTop, canon)
     }
 
     fun findGhosts(kana: String): List<GhostSuggestion> {

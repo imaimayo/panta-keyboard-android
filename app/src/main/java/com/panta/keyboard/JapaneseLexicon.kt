@@ -1,21 +1,21 @@
 package com.panta.keyboard
 
 import android.content.Context
-import java.io.BufferedReader
-import java.io.InputStreamReader
+import java.io.BufferedInputStream
+import java.io.DataInputStream
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.zip.GZIPInputStream
 
 /**
  * Offline Japanese lexicon + cost-driven Viterbi/DP clause segmenter + conjugation engine.
  *
- * Uses a curated high-priority core table available immediately at 0 ms, then asynchronously loads
- * the compiled Google Mozc OSS dictionary (`assets/ja_dict.gz`, BSD-3-Clause / IPAdic, ~85k
- * cost-ranked readings + ~4.8k verb/adjective stems) on a background daemon thread.
+ * Loads the compiled Google Mozc OSS binary dictionary (`PBD1` format in `assets/ja_dict.gz`,
+ * BSD-3-Clause / IPAdic: ~127k standalone-ranked readings + ~4.7k verb/adjective stems) into flat
+ * primitive arrays + UTF-16 char pools for near-instant load and zero-allocation binary-search
+ * lookups on every keystroke.
  */
 object JapaneseLexicon {
     private enum class Cat { BOS, USER, CORE, NOUN, PROPER, SUFFIX, PREFIX, ADV, INTERJ, VERB, ADJ, PARTICLE, AUX, UNKNOWN }
-
-    private class DictCand(val cost: Int, val cat: Char, val surface: String)
 
     private class VerbEntry(val tag: String, val cost: Int, val candStem: String, val core: Boolean)
 
@@ -30,9 +30,25 @@ object JapaneseLexicon {
         val cost: Int
     )
 
+    private val TAGS = arrayOf("I", "A", "IK", "k", "g", "s", "t", "n", "b", "m", "r", "u")
+
     private class DictSnapshot(
-        val nouns: Map<String, List<DictCand>>,
-        val verbs: Map<String, List<VerbEntry>>,
+        val nCount: Int,
+        val nKeyPool: CharArray,
+        val nKeyOff: IntArray,
+        val nCandStart: IntArray,
+        val cSurfPool: CharArray,
+        val cSurfOff: IntArray,
+        val cCost: ShortArray,
+        val cCat: ByteArray,
+        val vCount: Int,
+        val vKeyPool: CharArray,
+        val vKeyOff: IntArray,
+        val vEntryStart: IntArray,
+        val veSurfPool: CharArray,
+        val veSurfOff: IntArray,
+        val veCost: ShortArray,
+        val veTag: ByteArray,
         val maxNounLen: Int,
         val maxVerbStemLen: Int
     )
@@ -43,73 +59,135 @@ object JapaneseLexicon {
     @Volatile
     private var loading = false
 
+    private val loadedListeners = CopyOnWriteArrayList<() -> Unit>()
+
+    fun isLoaded(): Boolean = loaded != null
+
+    fun addOnLoadedListener(listener: () -> Unit) {
+        if (!loadedListeners.contains(listener)) loadedListeners.add(listener)
+        if (loaded != null) listener()
+    }
+
+    fun removeOnLoadedListener(listener: () -> Unit) {
+        loadedListeners.remove(listener)
+    }
+
+    private fun readIntLE(dis: DataInputStream): Int {
+        val b0 = dis.readUnsignedByte()
+        val b1 = dis.readUnsignedByte()
+        val b2 = dis.readUnsignedByte()
+        val b3 = dis.readUnsignedByte()
+        return b0 or (b1 shl 8) or (b2 shl 16) or (b3 shl 24)
+    }
+
+    private fun buildOffsets(lens: ByteArray, count: Int): IntArray {
+        val off = IntArray(count + 1)
+        var acc = 0
+        for (i in 0 until count) {
+            acc += lens[i].toInt() and 0xFF
+            off[i + 1] = acc
+        }
+        return off
+    }
+
+    private fun readShortArrayLE(dis: DataInputStream, count: Int): ShortArray {
+        val bytes = ByteArray(count * 2)
+        dis.readFully(bytes)
+        val out = ShortArray(count)
+        var p = 0
+        for (i in 0 until count) {
+            val lo = bytes[p].toInt() and 0xFF
+            val hi = bytes[p + 1].toInt() and 0xFF
+            out[i] = (lo or (hi shl 8)).toShort()
+            p += 2
+        }
+        return out
+    }
+
+    private fun readUtf8CharPool(dis: DataInputStream): CharArray {
+        val byteLen = readIntLE(dis)
+        val bytes = ByteArray(byteLen)
+        dis.readFully(bytes)
+        return String(bytes, Charsets.UTF_8).toCharArray()
+    }
+
     fun ensureLoadedAsync(context: Context) {
         if (loaded != null || loading) return
         loading = true
         val appCtx = context.applicationContext
         Thread({
             try {
-                val nouns = HashMap<String, List<DictCand>>(90000)
-                val verbs = HashMap<String, MutableList<VerbEntry>>(5200)
-                var maxN = 1
-                var maxV = 1
                 appCtx.assets.open("ja_dict.gz").use { raw ->
-                    GZIPInputStream(raw).use { gz ->
-                        BufferedReader(InputStreamReader(gz, Charsets.UTF_8), 65536).use { br ->
-                            var line = br.readLine()
-                            while (line != null) {
-                                val t1 = line.indexOf('\t')
-                                if (t1 > 0) {
-                                    when (line[0]) {
-                                        'N' -> {
-                                            val t2 = line.indexOf('\t', t1 + 1)
-                                            if (t2 > t1 + 1) {
-                                                val read = line.substring(t1 + 1, t2)
-                                                val rawItems = line.substring(t2 + 1).split('|')
-                                                val parsed = ArrayList<DictCand>(rawItems.size)
-                                                for (it in rawItems) {
-                                                    val c1 = it.indexOf(':')
-                                                    val c2 = if (c1 > 0) it.indexOf(':', c1 + 1) else -1
-                                                    if (c1 > 0 && c2 > c1 + 1) {
-                                                        val cost = it.substring(0, c1).toIntOrNull() ?: 5000
-                                                        val cat = it[c1 + 1]
-                                                        val surf = it.substring(c2 + 1)
-                                                        if (surf.isNotEmpty()) parsed.add(DictCand(cost, cat, surf))
-                                                    }
-                                                }
-                                                if (read.isNotEmpty() && parsed.isNotEmpty()) {
-                                                    nouns[read] = parsed
-                                                    if (read.length > maxN) maxN = read.length
-                                                }
-                                            }
-                                        }
-                                        'V' -> {
-                                            val t2 = line.indexOf('\t', t1 + 1)
-                                            val t3 = if (t2 > 0) line.indexOf('\t', t2 + 1) else -1
-                                            if (t2 > t1 + 1 && t3 > t2 + 1) {
-                                                val stem = line.substring(t1 + 1, t2)
-                                                val tag = line.substring(t2 + 1, t3)
-                                                val rawItems = line.substring(t3 + 1).split('|')
-                                                val list = verbs.getOrPut(stem) { ArrayList(3) }
-                                                for (it in rawItems) {
-                                                    val c1 = it.indexOf(':')
-                                                    if (c1 > 0) {
-                                                        val cost = it.substring(0, c1).toIntOrNull() ?: 4500
-                                                        val cstem = it.substring(c1 + 1)
-                                                        if (cstem.isNotEmpty()) list.add(VerbEntry(tag, cost, cstem, false))
-                                                    }
-                                                }
-                                                if (stem.length > maxV) maxV = stem.length
-                                            }
-                                        }
-                                    }
-                                }
-                                line = br.readLine()
+                    GZIPInputStream(raw, 65536).use { gz ->
+                        DataInputStream(BufferedInputStream(gz, 65536)).use { dis ->
+                            val magic = ByteArray(4)
+                            dis.readFully(magic)
+                            if (magic[0] != 'P'.code.toByte() || magic[1] != 'B'.code.toByte() ||
+                                magic[2] != 'D'.code.toByte() || magic[3] != '1'.code.toByte()
+                            ) {
+                                return@Thread
                             }
+                            val nCount = readIntLE(dis)
+                            val totalCands = readIntLE(dis)
+                            val vCount = readIntLE(dis)
+                            val totalVEntries = readIntLE(dis)
+                            val maxNounLen = dis.readUnsignedByte().coerceIn(1, 14)
+                            val maxVerbStemLen = dis.readUnsignedByte().coerceIn(1, 10)
+
+                            val nKeyPool = readUtf8CharPool(dis)
+                            val nKeyLens = ByteArray(nCount)
+                            dis.readFully(nKeyLens)
+                            val nCandCounts = ByteArray(nCount)
+                            dis.readFully(nCandCounts)
+
+                            val cSurfPool = readUtf8CharPool(dis)
+                            val cSurfLens = ByteArray(totalCands)
+                            dis.readFully(cSurfLens)
+                            val cCost = readShortArrayLE(dis, totalCands)
+                            val cCat = ByteArray(totalCands)
+                            dis.readFully(cCat)
+
+                            val vKeyPool = readUtf8CharPool(dis)
+                            val vKeyLens = ByteArray(vCount)
+                            dis.readFully(vKeyLens)
+                            val vEntryCounts = ByteArray(vCount)
+                            dis.readFully(vEntryCounts)
+
+                            val veSurfPool = readUtf8CharPool(dis)
+                            val veSurfLens = ByteArray(totalVEntries)
+                            dis.readFully(veSurfLens)
+                            val veCost = readShortArrayLE(dis, totalVEntries)
+                            val veTag = ByteArray(totalVEntries)
+                            dis.readFully(veTag)
+
+                            loaded = DictSnapshot(
+                                nCount = nCount,
+                                nKeyPool = nKeyPool,
+                                nKeyOff = buildOffsets(nKeyLens, nCount),
+                                nCandStart = buildOffsets(nCandCounts, nCount),
+                                cSurfPool = cSurfPool,
+                                cSurfOff = buildOffsets(cSurfLens, totalCands),
+                                cCost = cCost,
+                                cCat = cCat,
+                                vCount = vCount,
+                                vKeyPool = vKeyPool,
+                                vKeyOff = buildOffsets(vKeyLens, vCount),
+                                vEntryStart = buildOffsets(vEntryCounts, vCount),
+                                veSurfPool = veSurfPool,
+                                veSurfOff = buildOffsets(veSurfLens, totalVEntries),
+                                veCost = veCost,
+                                veTag = veTag,
+                                maxNounLen = maxNounLen,
+                                maxVerbStemLen = maxVerbStemLen
+                            )
                         }
                     }
                 }
-                loaded = DictSnapshot(nouns, verbs, maxN.coerceAtMost(14), maxV.coerceAtMost(10))
+                if (loaded != null) {
+                    for (l in loadedListeners) {
+                        runCatching { l() }
+                    }
+                }
             } catch (_: Exception) {
                 // Keep curated built-in lexicon if asset fails to load
             } finally {
@@ -117,8 +195,54 @@ object JapaneseLexicon {
             }
         }, "panta-dict-loader").apply {
             isDaemon = true
+            priority = Thread.MAX_PRIORITY - 1
             start()
         }
+    }
+
+    /** Zero-allocation binary search directly over UTF-16 char pool. */
+    private fun findKeyIndex(
+        pool: CharArray,
+        keyOff: IntArray,
+        count: Int,
+        query: String,
+        qStart: Int,
+        qLen: Int
+    ): Int {
+        var lo = 0
+        var hi = count - 1
+        while (lo <= hi) {
+            val mid = (lo + hi) ushr 1
+            val off = keyOff[mid]
+            val kLen = keyOff[mid + 1] - off
+            val minLen = if (kLen < qLen) kLen else qLen
+            var cmp = 0
+            var j = 0
+            while (j < minLen) {
+                val c1 = pool[off + j]
+                val c2 = query[qStart + j]
+                if (c1 != c2) {
+                    cmp = c1.code - c2.code
+                    break
+                }
+                j++
+            }
+            if (cmp == 0) cmp = kLen - qLen
+            if (cmp < 0) lo = mid + 1
+            else if (cmp > 0) hi = mid - 1
+            else return mid
+        }
+        return -1
+    }
+
+    private fun hasNoun(snap: DictSnapshot?, word: String): Boolean {
+        if (snap == null || word.isEmpty()) return false
+        return findKeyIndex(snap.nKeyPool, snap.nKeyOff, snap.nCount, word, 0, word.length) >= 0
+    }
+
+    private fun poolSlice(pool: CharArray, offArr: IntArray, idx: Int): String {
+        val start = offArr[idx]
+        return String(pool, start, offArr[idx + 1] - start)
     }
 
     private val PARTICLES_1 = setOf("は", "が", "を", "に", "で", "の", "と", "も", "へ", "や", "か", "ね", "よ", "わ", "さ", "な")
@@ -126,11 +250,11 @@ object JapaneseLexicon {
         "から", "まで", "より", "けど", "けれど", "けれども", "ので", "のに", "でも", "って",
         "には", "では", "とは", "にも", "とも", "への", "での", "との", "のは", "のが", "のを",
         "からは", "までは", "だけ", "ばかり", "ながら", "など", "かも", "かな", "よね", "だよ", "だね",
-        "ずつ", "くらい", "ぐらい"
+        "ずつ", "くらい", "ぐらい", "だけど", "なのに", "だから", "だけどね"
     )
     private val VALID_PARTICLE_PAIRS = setOf(
         "には", "では", "とは", "にも", "でも", "とも", "への", "での", "との", "のが", "のは",
-        "のを", "のに", "ので", "かも", "かな", "よね", "やか", "かよ", "かね", "だと", "にも"
+        "のを", "のに", "ので", "かも", "かな", "よね", "やか", "かよ", "かね", "だと"
     )
     private val AUXILIARIES = setOf(
         "です", "でした", "でしょう", "ですね", "ですよ", "ですか", "でしたら", "なので",
@@ -138,12 +262,13 @@ object JapaneseLexicon {
         "ない", "なかった", "なくて", "なければ", "じゃない", "ではない", "ではありません",
         "だった", "だろう", "だろうね", "たい", "たかった", "たくない", "て", "で", "た", "だ",
         "ている", "ていた", "ています", "ていました", "ていない", "ていません", "ておく", "てみる",
-        "てくる", "ていく", "てください", "てる", "てた", "でいる", "でいた", "でます", "でください",
+        "てくる", "てきた", "てきて", "てこない", "てこなかった", "ていく", "ていった", "てください",
+        "てる", "てた", "でいる", "でいた", "でます", "でください", "てしまう", "てしまった",
         "してほしい", "してください", "かもしれません", "かもしれない",
-        "こと", "もの", "よう", "そう", "らしい", "みたい", "すぎる", "やすい", "にくい"
+        "こと", "もの", "よう", "そう", "らしい", "みたい", "すぎる", "やすい", "にくい", "んだけど", "んです"
     )
 
-    // Curated high-priority overrides (guaranteed instant at 0 ms & fix Mozc cost-0 quirks)
+    // Curated high-priority overrides (instant at 0 ms before dict finishes loading & fixes known Mozc quirks)
     val coreWords: Map<String, List<String>> = mapOf(
         // Greetings & common phrases
         "こんにちは" to listOf("こんにちは", "今日は"),
@@ -230,7 +355,7 @@ object JapaneseLexicon {
         "にほん" to listOf("日本", "二本"),
         "にほんご" to listOf("日本語"),
         "えいご" to listOf("英語"),
-        // High-frequency everyday nouns (fixing Mozc slang/homophone quirks)
+        // Everyday nouns & nature words (fixing Mozc homophone/fragment quirks)
         "ちゅう" to listOf("中", "注", "昼", "虫", "宙"),
         "みち" to listOf("道", "未知", "路"),
         "くに" to listOf("国", "邦"),
@@ -239,10 +364,21 @@ object JapaneseLexicon {
         "あめ" to listOf("雨", "飴"),
         "はれ" to listOf("晴れ"),
         "くもり" to listOf("曇り"),
+        "ゆき" to listOf("雪", "行き", "ゆき"),
+        "そら" to listOf("空", "そら"),
+        "うみ" to listOf("海", "生み", "うみ"),
+        "やま" to listOf("山", "やま"),
+        "はな" to listOf("花", "鼻", "華"),
+        "ほし" to listOf("星", "ほし"),
+        "たいよう" to listOf("太陽", "大洋"),
+        "とり" to listOf("鳥", "取り", "撮り", "鶏"),
+        "あい" to listOf("愛", "合い", "会い"),
         "ことば" to listOf("言葉"),
         "もじ" to listOf("文字"),
         "にゅうりょく" to listOf("入力"),
         "へんかん" to listOf("変換", "返還"),
+        "おうとうせい" to listOf("応答性"),
+        "かんじ" to listOf("感じ", "漢字", "幹事"),
         "きーぼーど" to listOf("キーボード"),
         "ぶんせつ" to listOf("文節"),
         "ぶんしょう" to listOf("文章"),
@@ -274,10 +410,14 @@ object JapaneseLexicon {
         "ねこ" to listOf("猫"),
         "いぬ" to listOf("犬"),
         "ごはん" to listOf("ご飯", "ごはん"),
+        "ばんごはん" to listOf("晩ごはん", "晩ご飯"),
+        "ひるごはん" to listOf("昼ごはん", "昼ご飯"),
+        "あさごはん" to listOf("朝ごはん", "朝ご飯"),
         "みず" to listOf("水"),
         "おちゃ" to listOf("お茶"),
         "こーひー" to listOf("コーヒー", "珈琲"),
         "らーめん" to listOf("ラーメン"),
+        "かれー" to listOf("カレー"),
         "かふぇ" to listOf("カフェ"),
         "こもれび" to listOf("木漏れ日", "こもれび"),
         "こもれびこーひー" to listOf("木漏れ日コーヒー", "木漏れ日珈琲"),
@@ -334,6 +474,7 @@ object JapaneseLexicon {
         "かわいい" to listOf("かわいい", "可愛い"),
         "やばい" to listOf("やばい", "ヤバい", "ヤバイ"),
         "まじ" to listOf("マジ", "まじ", "本気"),
+        "つかれた" to listOf("疲れた", "つかれた"),
         "できる" to listOf("できる", "出来る"),
         "できた" to listOf("できた", "出来た"),
         "できない" to listOf("できない", "出来ない"),
@@ -356,11 +497,13 @@ object JapaneseLexicon {
         "いく" to listOf("行く", "いく"),
         "いった" to listOf("行った", "言った"),
         "いって" to listOf("行って", "言って"),
-        "くる" to listOf("来る"),
-        "きた" to listOf("来た"),
+        "くる" to listOf("来る", "くる"),
+        "きた" to listOf("来た", "北"),
         "きて" to listOf("来て"),
         "きます" to listOf("来ます"),
         "きました" to listOf("来ました"),
+        "こない" to listOf("こない", "来ない"),
+        "こなかった" to listOf("こなかった", "来なかった"),
         "かえる" to listOf("帰る", "変える", "替える", "換える"),
         "ふる" to listOf("降る", "振る", "古"),
         "ある" to listOf("ある", "有る"),
@@ -375,19 +518,28 @@ object JapaneseLexicon {
     private val coreVerbs: Map<String, List<VerbEntry>> = mapOf(
         "たべ" to listOf(VerbEntry("I", 1200, "食べ", true)),
         "み" to listOf(VerbEntry("I", 1200, "見", true)),
+        "で" to listOf(VerbEntry("I", 1000, "出", true)),
+        "いれ" to listOf(VerbEntry("I", 1200, "入れ", true)),
         "い" to listOf(VerbEntry("IK", 900, "行", true)),
-        "き" to listOf(VerbEntry("k", 1300, "聞", true)),
+        "き" to listOf(VerbEntry("k", 1300, "聞", true), VerbEntry("K_KI", 1250, "来", true)),
+        "こ" to listOf(VerbEntry("K_KO", 1250, "来", true)),
+        "く" to listOf(VerbEntry("K_KU", 1250, "来", true)),
         "かえ" to listOf(VerbEntry("r", 1600, "帰", true), VerbEntry("I", 1900, "変え", true)),
         "はし" to listOf(VerbEntry("r", 1700, "走", true)),
         "の" to listOf(VerbEntry("r", 1600, "乗", true), VerbEntry("m", 1600, "飲", true)),
         "か" to listOf(VerbEntry("u", 1400, "買", true), VerbEntry("k", 1400, "書", true)),
         "よ" to listOf(VerbEntry("m", 1500, "読", true)),
         "あそ" to listOf(VerbEntry("b", 1800, "遊", true)),
+        "つか" to listOf(VerbEntry("I", 1600, "疲れ", true), VerbEntry("u", 1500, "使", true)),
         "おいし" to listOf(VerbEntry("A", 1200, "美味し", true)),
         "あたらし" to listOf(VerbEntry("A", 950, "新し", true))
     )
 
     private val INFLECTIONS: Map<String, List<Inflection>> = buildInflections()
+    private val INFLECTIONS_BY_CHAR: Map<String, Map<Char, List<Inflection>>> =
+        INFLECTIONS.mapValues { (_, list) ->
+            list.groupBy { it.suffix[0] }
+        }
 
     private fun buildInflections(): Map<String, List<Inflection>> {
         fun godan(a: String, i: String, u: String, e: String, o: String, te: String, ta: String): List<Inflection> {
@@ -396,7 +548,11 @@ object JapaneseLexicon {
                 i + "ます", i + "ました", i + "ません", i + "ませんでした", i + "ましょう",
                 i + "たい", i + "たかった", i + "たくない", i + "たく", i + "ながら", i + "やすい", i + "にくい",
                 e, e + "ば", e + "る", e + "ます", e + "ない", o + "う",
-                te, ta, te + "いる", te + "いた", te + "います", te + "いました", te + "いない", te + "てる", te + "てた", te + "ください"
+                te, ta,
+                te + "いる", te + "いた", te + "います", te + "いました", te + "いない",
+                te + "くる", te + "きた", te + "きて", te + "こない", te + "こなかった",
+                te + "いく", te + "いった", te + "しまう", te + "しまった",
+                te + "てる", te + "てた", te + "ください"
             ).distinct().sortedByDescending { it.length }.map { Inflection(it, it == te) }
         }
 
@@ -405,13 +561,22 @@ object JapaneseLexicon {
             "ます", "ました", "ません", "ませんでした", "ましょう",
             "たい", "たかった", "たくない", "たく", "よう", "れば", "ろ", "よ",
             "られる", "られた", "られない", "させる", "させた", "させない",
-            "ている", "ていた", "ています", "ていました", "ていない", "てる", "てた", "てください",
+            "ている", "ていた", "ています", "ていました", "ていない",
+            "てくる", "てきた", "てきて", "てこない", "てこなかった",
+            "ていく", "ていった", "てしまう", "てしまった",
+            "てる", "てた", "てください",
             "ながら", "やすい", "にくい", "すぎる", "すぎた"
         ).sortedByDescending { it.length }.map { Inflection(it, it == "て") }
 
         val adj = listOf(
             "い", "く", "くて", "くない", "くなかった", "くなく", "かった", "ければ", "さ", "そう", "すぎる", "すぎた"
         ).sortedByDescending { it.length }.map { Inflection(it) }
+
+        val kKo = listOf("ない", "なかった", "なく", "られる", "られた", "られない", "させる", "よう", "い")
+            .sortedByDescending { it.length }.map { Inflection(it) }
+        val kKi = listOf("た", "て", "ます", "ました", "ません", "ませんでした", "ましょう", "たい", "てる", "てた", "てください")
+            .sortedByDescending { it.length }.map { Inflection(it, it == "て") }
+        val kKu = listOf("る", "れば").sortedByDescending { it.length }.map { Inflection(it) }
 
         return mapOf(
             "I" to ichidan,
@@ -425,43 +590,79 @@ object JapaneseLexicon {
             "b" to godan("ば", "び", "ぶ", "べ", "ぼ", "んで", "んだ"),
             "m" to godan("ま", "み", "む", "め", "も", "んで", "んだ"),
             "r" to godan("ら", "り", "る", "れ", "ろ", "って", "った"),
-            "u" to godan("わ", "い", "う", "え", "お", "って", "った")
+            "u" to godan("わ", "い", "う", "え", "お", "って", "った"),
+            "K_KO" to kKo,
+            "K_KI" to kKi,
+            "K_KU" to kKu
         )
     }
 
     // ---------- Candidate Lookup ----------
 
     fun lookupCandidates(reading: String): List<String> {
-        val out = ArrayList<String>()
+        val out = ArrayList<String>(10)
         coreWords[reading]?.forEach { if (it !in out) out.add(it) }
-        lookupInflectedCandidates(reading, true).forEach { if (it !in out) out.add(it) }
+        lookupInflectedCandidates(reading, true, out)
         val snap = loaded
         if (snap != null) {
-            snap.nouns[reading]?.forEach { if (it.surface !in out) out.add(it.surface) }
-            lookupInflectedCandidates(reading, false).forEach { if (it !in out) out.add(it) }
+            val idx = findKeyIndex(snap.nKeyPool, snap.nKeyOff, snap.nCount, reading, 0, reading.length)
+            if (idx >= 0) {
+                val cs = snap.nCandStart[idx]
+                val ce = snap.nCandStart[idx + 1]
+                for (ci in cs until ce) {
+                    val surf = poolSlice(snap.cSurfPool, snap.cSurfOff, ci)
+                    if (surf !in out) out.add(surf)
+                }
+            }
+            lookupInflectedCandidates(reading, false, out)
         }
         return out
     }
 
-    private fun lookupInflectedCandidates(word: String, useCore: Boolean): List<String> {
-        if (word.length < 2) return emptyList()
-        val out = ArrayList<String>()
-        val source = if (useCore) coreVerbs else (loaded?.verbs ?: return emptyList())
-        val maxStem = if (useCore) 6 else (loaded?.maxVerbStemLen ?: 6)
-        val upper = (word.length - 1).coerceAtMost(maxStem)
+    private fun lookupInflectedCandidates(word: String, useCore: Boolean, out: ArrayList<String>) {
+        val wLen = word.length
+        if (wLen < 2) return
+        val snap = loaded
+        if (!useCore && snap == null) return
+        val maxStem = if (useCore) 6 else snap!!.maxVerbStemLen
+        val upper = (wLen - 1).coerceAtMost(maxStem)
         for (len in upper downTo 1) {
-            val stem = word.substring(0, len)
-            val entries = source[stem] ?: continue
-            val rest = word.substring(len)
-            for (e in entries) {
-                val infls = INFLECTIONS[e.tag] ?: continue
-                if (infls.any { it.suffix == rest }) {
-                    val surface = e.candStem + rest
-                    if (surface !in out) out.add(surface)
+            val restChar = word[len]
+            val restLen = wLen - len
+            if (useCore) {
+                val stem = word.substring(0, len)
+                val entries = coreVerbs[stem] ?: continue
+                for (e in entries) {
+                    val infls = INFLECTIONS_BY_CHAR[e.tag]?.get(restChar) ?: continue
+                    if (matchesExactSuffix(infls, word, len, restLen)) {
+                        val surface = e.candStem + word.substring(len)
+                        if (surface !in out) out.add(surface)
+                    }
+                }
+            } else {
+                val vIdx = findKeyIndex(snap!!.vKeyPool, snap.vKeyOff, snap.vCount, word, 0, len)
+                if (vIdx < 0) continue
+                val es = snap.vEntryStart[vIdx]
+                val ee = snap.vEntryStart[vIdx + 1]
+                for (ei in es until ee) {
+                    val tag = TAGS[snap.veTag[ei].toInt() and 0xFF]
+                    val infls = INFLECTIONS_BY_CHAR[tag]?.get(restChar) ?: continue
+                    if (matchesExactSuffix(infls, word, len, restLen)) {
+                        val cstem = poolSlice(snap.veSurfPool, snap.veSurfOff, ei)
+                        val surface = cstem + word.substring(len)
+                        if (surface !in out) out.add(surface)
+                    }
                 }
             }
         }
-        return out
+    }
+
+    private fun matchesExactSuffix(infls: List<Inflection>, word: String, start: Int, len: Int): Boolean {
+        for (k in infls.indices) {
+            val s = infls[k].suffix
+            if (s.length == len && word.regionMatches(start, s, 0, len)) return true
+        }
+        return false
     }
 
     // ---------- Cost-Driven Viterbi / DP Segmentation ----------
@@ -469,7 +670,8 @@ object JapaneseLexicon {
     fun segment(
         kana: String,
         userWords: Map<String, String>,
-        topCandidateFn: (String) -> String
+        learnedTop: Map<String, String> = emptyMap(),
+        canonicalTop: Map<String, String> = emptyMap()
     ): MutableList<Segment> {
         if (kana.isEmpty()) return mutableListOf()
         val n = kana.length
@@ -482,61 +684,105 @@ object JapaneseLexicon {
         for (i in 0 until n) {
             val remain = n - i
             // 1. User words (highest priority)
-            for ((read, word) in userWords) {
-                if (read.isNotEmpty() && read.length <= remain && kana.startsWith(read, i)) {
-                    edgesAt[i].add(Edge(i, i + read.length, read, word, Cat.USER, segPen - 1200 - read.length * 360))
+            if (userWords.isNotEmpty()) {
+                for ((read, word) in userWords) {
+                    if (read.isNotEmpty() && read.length <= remain && kana.startsWith(read, i)) {
+                        edgesAt[i].add(Edge(i, i + read.length, read, word, Cat.USER, segPen - 1200 - read.length * 360))
+                    }
                 }
             }
-            // 2. Core words, particles, auxiliaries, and Mozc cost-ranked entries
+            // 2. Core words, particles, auxiliaries, and Mozc standalone-ranked entries
             val hi = remain.coerceAtMost(maxLen)
             for (len in 1..hi) {
-                val sub = kana.substring(i, i + len)
-                coreWords[sub]?.let { list ->
-                    val cost = segPen - 200 - len * 300
-                    edgesAt[i].add(Edge(i, i + len, sub, topCandidateFn(sub).ifEmpty { list.first() }, Cat.CORE, cost))
+                var sub: String? = null
+                fun subStr(): String {
+                    val s = sub ?: kana.substring(i, i + len)
+                    sub = s
+                    return s
                 }
-                if (len == 1 && sub in PARTICLES_1) {
-                    edgesAt[i].add(Edge(i, i + 1, sub, sub, Cat.PARTICLE, segPen + 950))
-                } else if (len >= 2 && sub in PARTICLES_MULTI) {
-                    edgesAt[i].add(Edge(i, i + len, sub, sub, Cat.PARTICLE, segPen + 700 - len * 240))
+                if (coreWords.containsKey(subStr())) {
+                    val s = subStr()
+                    val list = coreWords[s]!!
+                    val top = learnedTop[s] ?: userWords[s] ?: canonicalTop[s.lowercase()] ?: list.first()
+                    edgesAt[i].add(Edge(i, i + len, s, top, Cat.CORE, segPen - 200 - len * 300))
                 }
-                if (sub in AUXILIARIES) {
-                    edgesAt[i].add(Edge(i, i + len, sub, sub, Cat.AUX, segPen + 50 - len * 280))
+                if (len == 1) {
+                    val s = subStr()
+                    if (s in PARTICLES_1) {
+                        edgesAt[i].add(Edge(i, i + 1, s, s, Cat.PARTICLE, segPen + 950))
+                    }
+                } else {
+                    val s = subStr()
+                    if (s in PARTICLES_MULTI) {
+                        edgesAt[i].add(Edge(i, i + len, s, s, Cat.PARTICLE, segPen + 700 - len * 240))
+                    }
+                }
+                val sAux = subStr()
+                if (sAux in AUXILIARIES) {
+                    edgesAt[i].add(Edge(i, i + len, sAux, sAux, Cat.AUX, segPen + 50 - len * 280))
                 }
                 if (snap != null) {
-                    snap.nouns[sub]?.firstOrNull()?.let { c0 ->
-                        val cat = mapCat(c0.cat)
+                    val idx = findKeyIndex(snap.nKeyPool, snap.nKeyOff, snap.nCount, kana, i, len)
+                    if (idx >= 0) {
+                        val ci = snap.nCandStart[idx]
+                        val cat = mapCat(snap.cCat[ci].toInt().toChar())
+                        val rcost = snap.cCost[ci].toInt()
                         var extra = 0
                         if (len == 1 && cat != Cat.PARTICLE && cat != Cat.AUX) extra += 1900
                         else if (cat == Cat.PROPER) extra += 1200
                         else if (cat == Cat.VERB && len <= 2) extra += 1400
                         else if (cat == Cat.SUFFIX && len == 1) extra += 1600
-                        edgesAt[i].add(Edge(i, i + len, sub, c0.surface, cat, segPen + c0.cost + extra - len * 240))
+                        val surf = poolSlice(snap.cSurfPool, snap.cSurfOff, ci)
+                        edgesAt[i].add(Edge(i, i + len, sAux, surf, cat, segPen + rcost + extra - len * 240))
                     }
                 }
             }
 
-            // 3. Conjugated verbs & adjectives (core + Mozc-derived stems with real costs)
+            // 3. Conjugated verbs & adjectives (core + Mozc-derived stems, first-char indexed!)
             val vHi = (remain - 1).coerceAtMost(maxVerbStem)
             if (vHi >= 1) {
                 for (stemLen in 1..vHi) {
-                    val stem = kana.substring(i, i + stemLen)
-                    val cEntries = coreVerbs[stem]
-                    val sEntries = snap?.verbs?.get(stem)
-                    if (cEntries == null && sEntries == null) continue
                     val tailStart = i + stemLen
-                    val checkEntries = if (cEntries != null && sEntries != null) cEntries + sEntries else (cEntries ?: sEntries!!)
-                    for (e in checkEntries) {
-                        val infls = INFLECTIONS[e.tag] ?: continue
-                        for (infl in infls) {
-                            val end = tailStart + infl.suffix.length
-                            if (end <= n && kana.startsWith(infl.suffix, tailStart)) {
-                                val read = kana.substring(i, end)
-                                val surface = e.candStem + infl.suffix
-                                val cat = if (e.tag == "A") Cat.ADJ else Cat.VERB
-                                val cost = segPen + e.cost - read.length * 280 - (if (e.core) 200 else 0)
-                                edgesAt[i].add(Edge(i, end, read, surface, cat, cost))
-                                break
+                    val nextChar = kana[tailStart]
+                    val stem = kana.substring(i, tailStart)
+                    val cEntries = coreVerbs[stem]
+                    if (cEntries != null) {
+                        for (e in cEntries) {
+                            val infls = INFLECTIONS_BY_CHAR[e.tag]?.get(nextChar) ?: continue
+                            for (infl in infls) {
+                                val suf = infl.suffix
+                                val end = tailStart + suf.length
+                                if (end <= n && kana.regionMatches(tailStart, suf, 0, suf.length)) {
+                                    val read = kana.substring(i, end)
+                                    val surface = e.candStem + suf
+                                    val cat = if (e.tag == "A") Cat.ADJ else Cat.VERB
+                                    val cost = segPen + e.cost - read.length * 280 - 200
+                                    edgesAt[i].add(Edge(i, end, read, surface, cat, cost))
+                                    break
+                                }
+                            }
+                        }
+                    }
+                    if (snap != null) {
+                        val vIdx = findKeyIndex(snap.vKeyPool, snap.vKeyOff, snap.vCount, kana, i, stemLen)
+                        if (vIdx >= 0) {
+                            val es = snap.vEntryStart[vIdx]
+                            val ee = snap.vEntryStart[vIdx + 1]
+                            for (ei in es until ee) {
+                                val tag = TAGS[snap.veTag[ei].toInt() and 0xFF]
+                                val infls = INFLECTIONS_BY_CHAR[tag]?.get(nextChar) ?: continue
+                                for (infl in infls) {
+                                    val suf = infl.suffix
+                                    val end = tailStart + suf.length
+                                    if (end <= n && kana.regionMatches(tailStart, suf, 0, suf.length)) {
+                                        val read = kana.substring(i, end)
+                                        val cstem = poolSlice(snap.veSurfPool, snap.veSurfOff, ei)
+                                        val cat = if (tag == "A") Cat.ADJ else Cat.VERB
+                                        val cost = segPen + snap.veCost[ei].toInt() - read.length * 280
+                                        edgesAt[i].add(Edge(i, end, read, cstem + suf, cat, cost))
+                                        break
+                                    }
+                                }
                             }
                         }
                     }
@@ -562,11 +808,14 @@ object JapaneseLexicon {
         dp[0][Cat.BOS.ordinal] = 0
 
         for (i in 0 until n) {
+            val edges = edgesAt[i]
+            val eSize = edges.size
             for (pc in 0 until numCats) {
                 val curCost = dp[i][pc]
                 if (curCost >= INF) continue
                 val pCat = cats[pc]
-                for (edge in edgesAt[i]) {
+                for (ei in 0 until eSize) {
+                    val edge = edges[ei]
                     val ec = edge.cat.ordinal
                     val total = curCost + edge.cost + transitionCost(pCat, edge, kana)
                     if (total < dp[edge.end][ec]) {
@@ -594,10 +843,10 @@ object JapaneseLexicon {
         while (pos > 0 && prevEdge[pos][catIdx] != null) {
             val e = prevEdge[pos][catIdx]!!
             // Never run katakana/dict fallback on UNKNOWN edges; keep original hiragana!
-            val chosen = if (e.cat == Cat.USER || e.cat == Cat.PARTICLE || e.cat == Cat.AUX || e.cat == Cat.VERB || e.cat == Cat.ADJ || e.cat == Cat.UNKNOWN) {
-                e.surface
-            } else {
-                topCandidateFn(e.reading).ifEmpty { e.surface }
+            val chosen = when (e.cat) {
+                Cat.USER, Cat.PARTICLE, Cat.AUX, Cat.UNKNOWN -> e.surface
+                Cat.VERB, Cat.ADJ -> learnedTop[e.reading] ?: e.surface
+                else -> learnedTop[e.reading] ?: userWords[e.reading] ?: canonicalTop[e.reading.lowercase()] ?: e.surface
             }
             rawSegs.add(Segment(e.reading, chosen))
             val pp = prevPos[pos][catIdx]
@@ -612,14 +861,14 @@ object JapaneseLexicon {
         for (seg in rawSegs) {
             val isUnk = seg.text == seg.read &&
                 seg.read !in PARTICLES_1 && seg.read !in PARTICLES_MULTI &&
-                seg.read !in AUXILIARIES && seg.read !in coreWords &&
-                (loaded?.nouns?.containsKey(seg.read) != true)
+                seg.read !in AUXILIARIES && !coreWords.containsKey(seg.read) &&
+                !hasNoun(snap, seg.read)
             if (merged.isNotEmpty() && isUnk) {
                 val prev = merged.last()
                 val prevIsUnk = prev.text == prev.read &&
                     prev.read !in PARTICLES_1 && prev.read !in PARTICLES_MULTI &&
-                    prev.read !in AUXILIARIES && prev.read !in coreWords &&
-                    (loaded?.nouns?.containsKey(prev.read) != true)
+                    prev.read !in AUXILIARIES && !coreWords.containsKey(prev.read) &&
+                    !hasNoun(snap, prev.read)
                 if (prevIsUnk) {
                     val combined = prev.read + seg.read
                     merged[merged.lastIndex] = Segment(combined, combined)
@@ -666,6 +915,7 @@ object JapaneseLexicon {
             }
             Cat.SUFFIX -> {
                 if (prev == Cat.BOS) bonus += 1600
+                else if (prev == Cat.NOUN || prev == Cat.CORE) bonus -= 400
             }
             Cat.PREFIX -> {
                 if (next.end == full.length) bonus += 2400
@@ -693,20 +943,20 @@ object JapaneseLexicon {
     )
 
     fun suggestKanaTypo(kana: String): String? {
-        if (kana.length < 3 || kana in coreWords || loaded?.nouns?.containsKey(kana) == true) return null
+        if (kana.length < 3 || coreWords.containsKey(kana) || hasNoun(loaded, kana)) return null
         val n = kana.length
         for (i in 0 until n) {
             val ch = kana[i]
             DAKUTEN_EQUIV[ch]?.let { alt ->
                 val cand = kana.substring(0, i) + alt + kana.substring(i + 1)
-                if (cand in coreWords) return cand
+                if (coreWords.containsKey(cand)) return cand
             }
             val group = FLICK_GROUPS.firstOrNull { ch in it }
             if (group != null) {
                 for (alt in group) {
                     if (alt == ch) continue
                     val cand = kana.substring(0, i) + alt + kana.substring(i + 1)
-                    if (cand in coreWords) return cand
+                    if (coreWords.containsKey(cand)) return cand
                 }
             }
         }
