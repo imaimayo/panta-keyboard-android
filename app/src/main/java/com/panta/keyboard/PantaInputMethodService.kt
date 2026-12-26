@@ -55,8 +55,13 @@ class PantaInputMethodService : InputMethodService(), FitBoardView.KeyListener {
     private lateinit var rootFrame: GlassRootLayout
     private lateinit var stripCard: LinearLayout
     private lateinit var bunsetsuRow: LinearLayout
+    private lateinit var candidateBar: LinearLayout
     private lateinit var candidateWrap: HorizontalScrollView
     private lateinit var candidateRow: LinearLayout
+    private lateinit var expandCandBtn: FrameLayout
+    private lateinit var expandCandIcon: ImageView
+    private lateinit var candDrawer: android.widget.ScrollView
+    private lateinit var candGrid: LinearLayout
     private lateinit var shrinkBtn: ImageView
     private lateinit var extendBtn: ImageView
     private lateinit var splitBtn: ImageView
@@ -93,6 +98,7 @@ class PantaInputMethodService : InputMethodService(), FitBoardView.KeyListener {
     private var selectedIdx: Int? = null
     private var ghostHits = emptyList<GhostSuggestion>()
     private var showGhostList = false
+    private var candExpanded = false
     private var lastCommitted = ""
     private var lastCommittedLen = 0
     private var lastCommittedSegRead = ""
@@ -113,10 +119,12 @@ class PantaInputMethodService : InputMethodService(), FitBoardView.KeyListener {
         override fun onFitHostChanged(host: FitBridge.Host?, trial: Boolean) {
             if (!::boardHost.isInitialized) return
             if (host != null) {
+                candExpanded = false
                 mode = KbMode.KANA_12
                 showBoardMode()
                 stripCard.visibility = View.INVISIBLE
-                candidateWrap.visibility = View.GONE
+                candidateBar.visibility = View.GONE
+                candDrawer.visibility = View.GONE
                 fitBoard.reload(false)
                 host.ready(fitBoard.width > 0)
             } else {
@@ -228,6 +236,7 @@ class PantaInputMethodService : InputMethodService(), FitBoardView.KeyListener {
     }
 
     override fun onWindowHidden() {
+        candExpanded = false
         cancelTimersAndAi()
         dismissFlickPopup()
         super.onWindowHidden()
@@ -377,15 +386,48 @@ class PantaInputMethodService : InputMethodService(), FitBoardView.KeyListener {
             setMargins(dp(4f), 0, dp(4f), dp(4f))
         })
 
-        // Candidate row
+        // Candidate row + fixed right-edge expand button (Gboard-style drawer toggle)
+        candidateBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
         candidateWrap = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false }
         candidateRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(6f), dp(4f), dp(6f), dp(6f))
+            setPadding(dp(6f), dp(4f), dp(4f), dp(6f))
         }
         candidateWrap.addView(candidateRow)
-        rootFrame.addView(candidateWrap, LinearLayout.LayoutParams(-1, dp(40f)))
+        candidateBar.addView(candidateWrap, LinearLayout.LayoutParams(0, -1, 1f))
+
+        expandCandBtn = FrameLayout(this).apply {
+            contentDescription = "候補一覧を展開"
+            visibility = View.INVISIBLE
+            setOnClickListener {
+                candExpanded = !candExpanded
+                renderBars()
+            }
+        }
+        expandCandIcon = ImageView(this).apply {
+            setImageDrawable(LucideIcon(LucideIcon.CHEVRON_DOWN, c.onSurfaceVariant))
+        }
+        expandCandBtn.addView(expandCandIcon, FrameLayout.LayoutParams(dp(18f), dp(18f), Gravity.CENTER))
+        candidateBar.addView(expandCandBtn, LinearLayout.LayoutParams(dp(34f), dp(36f)).apply {
+            marginEnd = dp(4f)
+            bottomMargin = dp(2f)
+        })
+        rootFrame.addView(candidateBar, LinearLayout.LayoutParams(-1, dp(40f)))
+
+        // Expanded multi-row candidate grid drawer (replaces keyboard area, Zero-CLS for editor)
+        candDrawer = android.widget.ScrollView(this).apply {
+            visibility = View.GONE
+            setPadding(dp(6f), dp(4f), dp(6f), dp(8f))
+        }
+        candGrid = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        candDrawer.addView(candGrid, FrameLayout.LayoutParams(-1, -2))
+        rootFrame.addView(candDrawer, LinearLayout.LayoutParams(-1, dp(236f)))
 
         // Keyboard host: FitBoardView (12-key Voronoi) + altBoard (ROMAJI / EN / NUM / EMOJI)
         boardHost = FrameLayout(this)
@@ -457,6 +499,7 @@ class PantaInputMethodService : InputMethodService(), FitBoardView.KeyListener {
         val curEn = mode == KbMode.EN_12 || mode == KbMode.EN
         if (rawEnglish.isNotEmpty() && !targetEn) commitAll()
         if ((rawKana.isNotEmpty() || romajiBuf.isNotEmpty()) && (targetEn || target == KbMode.NUM || target == KbMode.SYM_QWERTY)) commitAll()
+        candExpanded = false
         mode = target
         if (target == KbMode.ROMAJI || target == KbMode.EN) lastQwertyMode = target
         if (!isDirectEnglishField && (target == KbMode.KANA_12 || target == KbMode.EN_12 || target == KbMode.ROMAJI || target == KbMode.EN)) {
@@ -764,7 +807,7 @@ class PantaInputMethodService : InputMethodService(), FitBoardView.KeyListener {
             handler.postDelayed(typoRunnable, 480)
         }
         if (GeminiStore.isReady(this) && GeminiStore.isAutoConvertEnabled(this)) {
-            handler.postDelayed(geminiAutoRunnable, 760)
+            handler.postDelayed(geminiAutoRunnable, 350)
         }
     }
 
@@ -991,6 +1034,7 @@ class PantaInputMethodService : InputMethodService(), FitBoardView.KeyListener {
         selectedIdx = null
         ghostHits = emptyList()
         showGhostList = false
+        candExpanded = false
         undoSnap = null
         pendingTypoPair = null
         if (::regPanel.isInitialized) regPanel.visibility = View.GONE
@@ -1037,19 +1081,25 @@ class PantaInputMethodService : InputMethodService(), FitBoardView.KeyListener {
         renderBars()
     }
 
-    /** Commits the front segment immediately and advances composing/candidates to the next clause. */
-    private fun commitFrontSegment(chosen: String) {
+    /** Commits the front segment (or prefix prediction) immediately and advances to the next clause. */
+    private fun commitFrontSegment(chosen: String, targetRead: String = "", isPrefix: Boolean = false) {
         if (segments.isEmpty()) return
-        val seg = segments.removeAt(0)
+        val firstSeg = segments[0]
+        val consumedFull = isPrefix && targetRead.isNotEmpty() && rawKana.startsWith(targetRead)
+        val effectiveRead = when {
+            consumedFull -> targetRead
+            isPrefix && targetRead.isNotEmpty() -> targetRead
+            else -> firstSeg.read
+        }
         cancelTimersAndAi()
         if (!isPasswordField) {
             HabitLearner.confirmPending(this)
-            engine.recordChoice(seg.read, chosen)
+            engine.recordChoice(effectiveRead, chosen)
             if (lastCommittedSegRead.isNotEmpty()) {
-                HabitLearner.recordPhrase(this, engine.learningEnabled, lastCommittedSegRead, seg.read)
+                HabitLearner.recordPhrase(this, engine.learningEnabled, lastCommittedSegRead, effectiveRead)
             }
-            lastCommittedSegRead = seg.read
-            lastCommitted = seg.read
+            lastCommittedSegRead = effectiveRead
+            lastCommitted = if (isPrefix) firstSeg.read else effectiveRead
             lastCommittedLen = chosen.length
             HabitLearner.flush(this)
         } else {
@@ -1057,14 +1107,21 @@ class PantaInputMethodService : InputMethodService(), FitBoardView.KeyListener {
             lastCommitted = ""
             lastCommittedLen = 0
         }
-        rawKana = if (rawKana.startsWith(seg.read)) {
-            rawKana.substring(seg.read.length)
+        if (consumedFull) {
+            rawKana = rawKana.substring(targetRead.length)
+            segments = engine.segment(rawKana)
         } else {
-            segments.joinToString("") { it.read }
+            segments.removeAt(0)
+            rawKana = if (rawKana.startsWith(firstSeg.read)) {
+                rawKana.substring(firstSeg.read.length)
+            } else {
+                segments.joinToString("") { it.read }
+            }
         }
         currentInputConnection?.commitText(chosen, 1)
         ghostHits = emptyList()
         showGhostList = false
+        candExpanded = false
         undoSnap = null
         pendingTypoPair = null
         if (::regPanel.isInitialized) regPanel.visibility = View.GONE
@@ -1320,25 +1377,34 @@ class PantaInputMethodService : InputMethodService(), FitBoardView.KeyListener {
         // Candidate bar visibility obeys hideCandidatesUntilFocus setting (always shown for English fix / ghost list)
         val enFix = if (rawEnglish.isNotEmpty()) engine.suggestEnglishFix(rawEnglish) else null
         val showCandBar = showGhostList || hasSel || enFix != null || !engine.hideCandidatesUntilFocus
-        candidateWrap.visibility = if (showCandBar && FitBridge.host() == null) View.VISIBLE else View.GONE
+        val inCalib = FitBridge.host() != null
+        candidateBar.visibility = if (showCandBar && !inCalib) View.VISIBLE else View.GONE
         candidateRow.removeAllViews()
+
+        val drawerItems = ArrayList<Triple<String, Boolean, () -> Unit>>()
 
         if (rawEnglish.isNotEmpty()) {
             if (enFix != null && enFix != rawEnglish) {
-                addCandChip(enFix, true) {
+                val tap: () -> Unit = {
                     currentInputConnection?.commitText("$enFix ", 1)
                     clearComposingState()
                     renderBars()
                 }
+                addCandChip(enFix, true, tap)
+                drawerItems.add(Triple(enFix, true, tap))
             }
-            addCandChip(rawEnglish, false) {
+            val tapRaw: () -> Unit = {
                 currentInputConnection?.commitText("$rawEnglish ", 1)
                 clearComposingState()
                 renderBars()
             }
+            addCandChip(rawEnglish, false, tapRaw)
+            drawerItems.add(Triple(rawEnglish, false, tapRaw))
         } else if (showGhostList && ghostHits.isNotEmpty()) {
             ghostHits.forEach { item ->
-                addCandChip(item.full, false) { acceptGhost(item, true) }
+                val tap: () -> Unit = { acceptGhost(item, true) }
+                addCandChip(item.full, false, tap)
+                drawerItems.add(Triple(item.full, false, tap))
             }
         } else if (segments.isNotEmpty()) {
             val targetIdx = if (sel != null && sel in segments.indices) sel else 0
@@ -1347,20 +1413,50 @@ class PantaInputMethodService : InputMethodService(), FitBoardView.KeyListener {
                 lastCandRead = target.read
                 candidateWrap.scrollTo(0, 0)
             }
-            engine.getCandidates(target.read, target.alts).take(10).forEach { cand ->
-                addCandChip(cand, engine.isUserWord(target.read, cand) || cand == target.text) {
+            val allowPrefix = (targetIdx == 0 || targetIdx == segments.lastIndex)
+            val entries = engine.getRichCandidates(
+                reading = target.read,
+                extraAlts = target.alts,
+                includePrefix = allowPrefix,
+                maxExact = 24,
+                maxPrefix = 18
+            )
+            for (entry in entries) {
+                val hi = !entry.isPrefix && (engine.isUserWord(target.read, entry.text) || entry.text == target.text)
+                val tap: () -> Unit = {
                     if (targetIdx == 0) {
-                        commitFrontSegment(cand)
+                        commitFrontSegment(entry.text, entry.read, entry.isPrefix)
                     } else {
-                        target.text = cand
-                        engine.recordChoice(target.read, cand)
+                        target.text = entry.text
+                        engine.recordChoice(target.read, entry.text)
+                        candExpanded = false
                         updateComposing()
                         renderBars()
                     }
                 }
+                addCandChip(entry.text, hi, tap)
+                drawerItems.add(Triple(entry.text, hi, tap))
             }
         } else {
             lastCandRead = ""
+        }
+
+        val canExpand = !inCalib && drawerItems.size > 3
+        if (!canExpand) candExpanded = false
+        expandCandBtn.visibility = if (canExpand) View.VISIBLE else View.INVISIBLE
+        expandCandBtn.isEnabled = canExpand
+        expandCandIcon.setImageDrawable(
+            LucideIcon(if (candExpanded) LucideIcon.CHEVRON_UP else LucideIcon.CHEVRON_DOWN, c.onSurfaceVariant)
+        )
+        expandCandBtn.background = roundBg(if (candExpanded) c.surfaceHighest else Color.TRANSPARENT, 10f)
+
+        if (candExpanded && !inCalib && showCandBar) {
+            populateCandDrawer(drawerItems)
+            candDrawer.visibility = View.VISIBLE
+            boardHost.visibility = View.GONE
+        } else {
+            candDrawer.visibility = View.GONE
+            boardHost.visibility = View.VISIBLE
         }
     }
 
@@ -1371,6 +1467,38 @@ class PantaInputMethodService : InputMethodService(), FitBoardView.KeyListener {
             setOnClickListener { onTap() }
         }
         candidateRow.addView(chip, LinearLayout.LayoutParams(-2, -2).apply { marginEnd = dp(6f) })
+    }
+
+    private fun populateCandDrawer(items: List<Triple<String, Boolean, () -> Unit>>) {
+        candGrid.removeAllViews()
+        val maxW = (resources.displayMetrics.widthPixels - dp(24f)).coerceAtLeast(dp(200f))
+        val gap = dp(6f)
+        val padH = dp(24f)
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            textSize = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, 14f, resources.displayMetrics)
+        }
+        var row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        var rowW = 0
+        for ((label, hi, onTap) in items) {
+            val estW = (paint.measureText(label) + padH).roundToInt().coerceAtLeast(dp(44f))
+            if (rowW > 0 && rowW + gap + estW > maxW) {
+                candGrid.addView(row, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(6f) })
+                row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                rowW = 0
+            }
+            val chip = M3Views.text(this, label, 14f, if (hi) c.onPrimaryContainer else c.onSurface).apply {
+                gravity = Gravity.CENTER
+                background = roundBg(if (hi) c.primaryContainer else c.surface, 12f)
+                setPadding(dp(12f), dp(9f), dp(12f), dp(9f))
+                setOnClickListener { onTap() }
+            }
+            row.addView(chip, LinearLayout.LayoutParams(-2, -2).apply { marginEnd = gap })
+            rowW += estW + gap
+        }
+        if (row.childCount > 0) {
+            candGrid.addView(row, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(6f) })
+        }
+        candDrawer.scrollTo(0, 0)
     }
 
     // ---------- Alt boards: ROMAJI / EN (Alphabet) / Numbers / Emoji ----------

@@ -34,8 +34,8 @@ object GeminiClient {
         val alts: List<String>
     )
 
-    private const val CONNECT_TIMEOUT_MS = 4500
-    private const val READ_TIMEOUT_MS = 8500
+    private const val CONNECT_TIMEOUT_MS = 3000
+    private const val READ_TIMEOUT_MS = 5000
     private const val MAX_CACHE = 64
 
     private val executor = Executors.newSingleThreadExecutor { r ->
@@ -50,19 +50,12 @@ object GeminiClient {
     }
 
     private const val JA_SYSTEM_PROMPT =
-        "You are a fast, accurate Japanese IME converter and typo corrector. " +
-        "Input is hiragana or romaji typed by a user on a 12-key flick or QWERTY keyboard, plus optional preceding context. " +
-        "Fix obvious typos (flick direction slips, missing/extra dakuten or small kana, dropped vowels, transposed romaji keys). " +
-        "Segment into natural Japanese bunsetsu clauses without breaking words at particles. " +
-        "Convert each clause into the most natural kanji/kana/katakana/English form fitting the context. " +
-        "Keep every segments[].read in clean hiragana (or lowercase romaji/English only for English words) so concatenating segments[].read equals the typo-fixed reading. " +
-        "Provide 0-3 useful alternative surface candidates in alts for non-particle clauses. " +
-        "If no typo was fixed, set corrected=false; if a typo was fixed, set corrected=true."
+        "Japanese IME: fix obvious flick/romaji/dakuten typos, split into bunsetsu, " +
+        "convert to natural kanji/kana. r=hiragana reading, t=surface, c=true only if typo fixed."
 
     private const val EN_SYSTEM_PROMPT =
-        "You are a fast English typing typo corrector for a mobile keyboard. " +
-        "Fix spelling mistakes, transposed letters, and standard brand casing (e.g. iphone -> iPhone, github -> GitHub). " +
-        "Return corrected=true only if the output differs from the input. Keep wording faithful; do not rewrite tone."
+        "English IME typo fixer: fix spelling, transposed letters, and brand casing " +
+        "(iphone->iPhone, github->GitHub). t=result, c=true only if changed."
 
     fun cancelPending() {
         seq.incrementAndGet()
@@ -83,7 +76,7 @@ object GeminiClient {
         }
         val key = GeminiStore.getApiKey(context)
         val model = GeminiStore.model(context)
-        val ctxTail = beforeCursor.takeLast(32)
+        val ctxTail = beforeCursor.takeLast(20)
         val cacheKey = "$model|$ctxTail|$cleanInput"
         synchronized(jaCache) { jaCache[cacheKey] }?.let { cached ->
             mainHandler.post { if (seq.get() == id) onResult(cached) }
@@ -94,31 +87,28 @@ object GeminiClient {
             if (seq.get() != id) return@execute
             try {
                 val prompt = if (ctxTail.isNotEmpty()) {
-                    "context_before: $ctxTail\ninput: $cleanInput"
+                    "ctx:$ctxTail\nin:$cleanInput"
                 } else {
-                    "input: $cleanInput"
+                    "in:$cleanInput"
                 }
+                // Compact schema without alts (local PBD1 dict supplies instant homophones)
                 val schema = JSONObject()
                     .put("type", "OBJECT")
                     .put("properties", JSONObject()
-                        .put("corrected", JSONObject().put("type", "BOOLEAN"))
-                        .put("segments", JSONObject()
+                        .put("c", JSONObject().put("type", "BOOLEAN"))
+                        .put("s", JSONObject()
                             .put("type", "ARRAY")
                             .put("items", JSONObject()
                                 .put("type", "OBJECT")
                                 .put("properties", JSONObject()
-                                    .put("read", JSONObject().put("type", "STRING"))
-                                    .put("text", JSONObject().put("type", "STRING"))
-                                    .put("alts", JSONObject()
-                                        .put("type", "ARRAY")
-                                        .put("items", JSONObject().put("type", "STRING"))
-                                    )
+                                    .put("r", JSONObject().put("type", "STRING"))
+                                    .put("t", JSONObject().put("type", "STRING"))
                                 )
-                                .put("required", JSONArray().put("read").put("text"))
+                                .put("required", JSONArray().put("r").put("t"))
                             )
                         )
                     )
-                    .put("required", JSONArray().put("corrected").put("segments"))
+                    .put("required", JSONArray().put("c").put("s"))
 
                 val rawText = callGenerateContent(key, model, JA_SYSTEM_PROMPT, prompt, schema)
                 if (seq.get() != id) return@execute
@@ -158,28 +148,16 @@ object GeminiClient {
                 val schema = JSONObject()
                     .put("type", "OBJECT")
                     .put("properties", JSONObject()
-                        .put("corrected", JSONObject().put("type", "BOOLEAN"))
-                        .put("text", JSONObject().put("type", "STRING"))
-                        .put("alts", JSONObject()
-                            .put("type", "ARRAY")
-                            .put("items", JSONObject().put("type", "STRING"))
-                        )
+                        .put("c", JSONObject().put("type", "BOOLEAN"))
+                        .put("t", JSONObject().put("type", "STRING"))
                     )
-                    .put("required", JSONArray().put("corrected").put("text"))
+                    .put("required", JSONArray().put("c").put("t"))
 
-                val rawText = callGenerateContent(key, model, EN_SYSTEM_PROMPT, "input: $clean", schema)
+                val rawText = callGenerateContent(key, model, EN_SYSTEM_PROMPT, "in:$clean", schema)
                 if (seq.get() != id) return@execute
                 val json = JSONObject(rawText)
-                val outText = json.optString("text", clean).trim().ifEmpty { clean }
-                val altsArr = json.optJSONArray("alts")
-                val alts = mutableListOf<String>()
-                if (altsArr != null) {
-                    for (i in 0 until altsArr.length().coerceAtMost(4)) {
-                        val a = altsArr.optString(i).trim()
-                        if (a.isNotEmpty() && a != outText && a !in alts) alts.add(a)
-                    }
-                }
-                val result = EnglishResult(outText != clean, outText, alts)
+                val outText = json.optString("t", clean).trim().ifEmpty { clean }
+                val result = EnglishResult(outText != clean, outText, emptyList())
                 mainHandler.post { if (seq.get() == id) onResult(result) }
             } catch (e: Exception) {
                 if (seq.get() == id) {
@@ -215,26 +193,18 @@ object GeminiClient {
 
     private fun parseJapaneseResult(rawText: String, originalInput: String): ConvertResult? {
         val json = JSONObject(rawText)
-        val arr = json.optJSONArray("segments") ?: return null
+        val arr = json.optJSONArray("s") ?: return null
         val segs = mutableListOf<Segment>()
         for (i in 0 until arr.length()) {
             val obj = arr.optJSONObject(i) ?: continue
-            val read = obj.optString("read").trim()
-            val text = obj.optString("text").trim()
+            val read = obj.optString("r").trim()
+            val text = obj.optString("t").trim()
             if (read.isEmpty() || text.isEmpty()) continue
-            val altsArr = obj.optJSONArray("alts")
-            val alts = mutableListOf<String>()
-            if (altsArr != null) {
-                for (j in 0 until altsArr.length().coerceAtMost(4)) {
-                    val a = altsArr.optString(j).trim()
-                    if (a.isNotEmpty() && a != text && a !in alts) alts.add(a)
-                }
-            }
-            segs.add(Segment(read, text, alts))
+            segs.add(Segment(read, text, emptyList()))
         }
         if (segs.isEmpty()) return null
         val joinedRead = segs.joinToString("") { it.read }
-        val corrected = json.optBoolean("corrected", false) || joinedRead != originalInput
+        val corrected = json.optBoolean("c", false) || joinedRead != originalInput
         return ConvertResult(corrected, joinedRead, segs)
     }
 
@@ -252,45 +222,45 @@ object GeminiClient {
             connectTimeout = CONNECT_TIMEOUT_MS
             readTimeout = READ_TIMEOUT_MS
             doOutput = true
+            useCaches = false
             setRequestProperty("Content-Type", "application/json; charset=UTF-8")
+            setRequestProperty("Connection", "keep-alive")
             setRequestProperty("x-goog-api-key", apiKey)
         }
-        try {
-            val genCfg = JSONObject()
-                .put("responseMimeType", "application/json")
-                .put("responseSchema", schema)
-            if (model.startsWith("gemini-3") || model.startsWith("gemini-4") || model.startsWith("gemini-helium")) {
-                genCfg.put("thinkingConfig", JSONObject().put("thinkingLevel", "minimal"))
-            }
-            val payload = JSONObject()
-                .put("systemInstruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", systemPrompt))))
-                .put("contents", JSONArray().put(
-                    JSONObject()
-                        .put("role", "user")
-                        .put("parts", JSONArray().put(JSONObject().put("text", userPrompt)))
-                ))
-                .put("generationConfig", genCfg)
-
-            OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { it.write(payload.toString()) }
-            val code = conn.responseCode
-            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-            val body = stream?.let { BufferedReader(InputStreamReader(it, Charsets.UTF_8)).use { br -> br.readText() } } ?: ""
-            if (code !in 200..299) {
-                throw RuntimeException("HTTP $code")
-            }
-            val resp = JSONObject(body)
-            val candidates = resp.optJSONArray("candidates") ?: throw RuntimeException("応答が空です")
-            val content = candidates.optJSONObject(0)?.optJSONObject("content") ?: throw RuntimeException("応答形式エラー")
-            val parts = content.optJSONArray("parts") ?: throw RuntimeException("応答本文なし")
-            for (i in 0 until parts.length()) {
-                val p = parts.optJSONObject(i) ?: continue
-                val txt = p.optString("text")
-                if (txt.isNotEmpty() && !p.optBoolean("thought", false)) return txt
-            }
-            throw RuntimeException("テキスト応答なし")
-        } finally {
-            conn.disconnect()
+        val genCfg = JSONObject()
+            .put("responseMimeType", "application/json")
+            .put("responseSchema", schema)
+        if (model.startsWith("gemini-3") || model.startsWith("gemini-4") || model.startsWith("gemini-helium")) {
+            genCfg.put("thinkingConfig", JSONObject().put("thinkingLevel", "minimal"))
         }
+        val payload = JSONObject()
+            .put("systemInstruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", systemPrompt))))
+            .put("contents", JSONArray().put(
+                JSONObject()
+                    .put("role", "user")
+                    .put("parts", JSONArray().put(JSONObject().put("text", userPrompt)))
+            ))
+            .put("generationConfig", genCfg)
+
+        OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { it.write(payload.toString()) }
+        val code = conn.responseCode
+        val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+        val body = stream?.use { BufferedReader(InputStreamReader(it, Charsets.UTF_8)).readText() } ?: ""
+        if (code !in 200..299) {
+            conn.disconnect()
+            throw RuntimeException("HTTP $code")
+        }
+        // Leave connection open for HTTP keep-alive socket reuse after draining response stream
+        val resp = JSONObject(body)
+        val candidates = resp.optJSONArray("candidates") ?: throw RuntimeException("応答が空です")
+        val content = candidates.optJSONObject(0)?.optJSONObject("content") ?: throw RuntimeException("応答形式エラー")
+        val parts = content.optJSONArray("parts") ?: throw RuntimeException("応答本文なし")
+        for (i in 0 until parts.length()) {
+            val p = parts.optJSONObject(i) ?: continue
+            val txt = p.optString("text")
+            if (txt.isNotEmpty() && !p.optBoolean("thought", false)) return txt
+        }
+        throw RuntimeException("テキスト応答なし")
     }
 
     private fun conciseError(e: Exception): String {

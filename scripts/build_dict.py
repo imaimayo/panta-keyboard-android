@@ -11,7 +11,7 @@ Binary format (`app/src/main/assets/ja_dict.gz`, little-endian):
   - Nouns (sorted by reading in UTF-16 code-unit order):
       u32 n_key_utf8_len + bytes[n_key_utf8_len]
       u8  n_key_lens[n_count]              (UTF-16 char lengths)
-      u8  n_cand_counts[n_count]           (1..8 candidates per reading)
+      u8  n_cand_counts[n_count]           (1..20 candidates per reading)
       u32 c_surf_utf8_len + bytes[c_surf_utf8_len]
       u8  c_surf_lens[total_cands]         (UTF-16 char lengths)
       i16 c_costs[total_cands]             (standalone-ranked cost, clamped 0..32000)
@@ -50,10 +50,10 @@ BAD_STANDALONE_FORMS = (
     "仮定縮約", "体言接続特殊", "命令ｅ", "命令ろ", "命令ｉ", "命令ｙｏ", "仮定形",
 )
 
-MAX_COST = 6800
+MAX_COST = 7500
 MAX_VERB_COST = 5800
 MAX_PROPER_COST = 4200
-MAX_CANDS_PER_READING = 8
+MAX_CANDS_PER_READING = 20
 MAX_ENTRIES_PER_STEM = 6
 
 

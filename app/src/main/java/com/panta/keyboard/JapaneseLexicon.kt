@@ -600,7 +600,7 @@ object JapaneseLexicon {
     // ---------- Candidate Lookup ----------
 
     fun lookupCandidates(reading: String): List<String> {
-        val out = ArrayList<String>(10)
+        val out = ArrayList<String>(24)
         coreWords[reading]?.forEach { if (it !in out) out.add(it) }
         lookupInflectedCandidates(reading, true, out)
         val snap = loaded
@@ -615,6 +615,98 @@ object JapaneseLexicon {
                 }
             }
             lookupInflectedCandidates(reading, false, out)
+        }
+        return out
+    }
+
+    private fun findLowerBound(pool: CharArray, keyOff: IntArray, count: Int, prefix: String): Int {
+        val pLen = prefix.length
+        var lo = 0
+        var hi = count
+        while (lo < hi) {
+            val mid = (lo + hi) ushr 1
+            val off = keyOff[mid]
+            val kLen = keyOff[mid + 1] - off
+            val minLen = if (kLen < pLen) kLen else pLen
+            var cmp = 0
+            var j = 0
+            while (j < minLen) {
+                val c1 = pool[off + j]
+                val c2 = prefix[j]
+                if (c1 != c2) {
+                    cmp = c1.code - c2.code
+                    break
+                }
+                j++
+            }
+            if (cmp == 0) cmp = kLen - pLen
+            if (cmp < 0) lo = mid + 1 else hi = mid
+        }
+        return lo
+    }
+
+    private fun hasPrefixAt(pool: CharArray, off: Int, kLen: Int, prefix: String): Boolean {
+        val pLen = prefix.length
+        if (kLen < pLen) return false
+        for (j in 0 until pLen) {
+            if (pool[off + j] != prefix[j]) return false
+        }
+        return true
+    }
+
+    /** Fast prefix predictive lookup returning (fullReading, kanjiSurface) pairs ranked by cost & length. */
+    fun lookupPrefixCandidates(prefix: String, limit: Int = 20): List<Pair<String, String>> {
+        if (prefix.isEmpty() || limit <= 0) return emptyList()
+        val pLen = prefix.length
+        val maxKeyLen = pLen + 7
+
+        class Scored(val score: Int, val read: String, val surf: String)
+        val scored = ArrayList<Scored>(48)
+
+        // Core everyday words (available instantly at 0 ms)
+        for ((r, list) in coreWords) {
+            if (r.length > pLen && r.length <= maxKeyLen && r.startsWith(prefix)) {
+                val top = list.first()
+                if (top != r) {
+                    scored.add(Scored(800 + (r.length - pLen) * 180, r, top))
+                }
+            }
+        }
+
+        // Mozc PBD1 binary-search prefix scan (capped at 450 consecutive keys -> <0.2 ms)
+        val snap = loaded
+        if (snap != null) {
+            var idx = findLowerBound(snap.nKeyPool, snap.nKeyOff, snap.nCount, prefix)
+            val endIdx = (idx + 450).coerceAtMost(snap.nCount)
+            while (idx < endIdx) {
+                val off = snap.nKeyOff[idx]
+                val kLen = snap.nKeyOff[idx + 1] - off
+                if (!hasPrefixAt(snap.nKeyPool, off, kLen, prefix)) break
+                if (kLen > pLen && kLen <= maxKeyLen) {
+                    val ci = snap.nCandStart[idx]
+                    val catCh = snap.cCat[ci].toInt().toChar()
+                    val rcost = snap.cCost[ci].toInt()
+                    if (rcost <= 6000 && catCh != 'E' && catCh != 'F' && catCh != 'S' && catCh != 'I') {
+                        val read = String(snap.nKeyPool, off, kLen)
+                        val surf = poolSlice(snap.cSurfPool, snap.cSurfOff, ci)
+                        if (surf != read) {
+                            scored.add(Scored(rcost + (kLen - pLen) * 200, read, surf))
+                        }
+                    }
+                }
+                idx++
+            }
+        }
+
+        if (scored.isEmpty()) return emptyList()
+        scored.sortBy { it.score }
+        val out = ArrayList<Pair<String, String>>(limit)
+        val seen = HashSet<String>(limit * 2)
+        for (item in scored) {
+            if (seen.add(item.surf)) {
+                out.add(item.read to item.surf)
+                if (out.size >= limit) break
+            }
         }
         return out
     }

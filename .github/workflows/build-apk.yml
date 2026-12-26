@@ -32,18 +32,18 @@ jobs:
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: PantaKeyboard-v3.5.4
-          path: app/build/outputs/apk/debug/PantaKeyboard-v3.5.4-debug.apk
+          name: PantaKeyboard-v3.6.0
+          path: app/build/outputs/apk/debug/PantaKeyboard-v3.6.0-debug.apk
 
-      - name: Upload APK to Release v3.5.4
+      - name: Upload APK to Release v3.6.0
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          cp app/build/outputs/apk/debug/PantaKeyboard-v3.5.4-debug.apk PantaKeyboard-v3.5.4.apk
-          if gh release view v3.5.4 >/dev/null 2>&1; then
-            gh release upload v3.5.4 PantaKeyboard-v3.5.4.apk --clobber
+          cp app/build/outputs/apk/debug/PantaKeyboard-v3.6.0-debug.apk PantaKeyboard-v3.6.0.apk
+          if gh release view v3.6.0 >/dev/null 2>&1; then
+            gh release upload v3.6.0 PantaKeyboard-v3.6.0.apk --clobber
           else
-            gh release create v3.5.4 PantaKeyboard-v3.5.4.apk \
-              --title "Panta Keyboard v3.5.4" \
-              --notes "学習したフリック角度（da）のみが更新された場合にも次回キーボード表示時に確実に反映されるよう FitBoardView.same() を修正 / Gemini・オフライン自動補正で採用した修正パターンを HabitLearner に保存し、次回は通信なし 0 ms で「学習補正」として再利用できるよう接続（戻す押下時の抑止も全補正経路へ適用）"
+            gh release create v3.6.0 PantaKeyboard-v3.6.0.apk \
+              --title "Panta Keyboard v3.6.0" \
+              --notes "Gboard並みの豊富な漢字候補を実現：PBD1辞書を約21万読み / 28.2万候補（1読み最大20同音異義語）へ拡充 / ゼロアロケーション二分探索による前方一致予測変換（にほん→日本語・日本人等、かん→考える・簡単等）を搭載 / 候補欄右端の展開ボタン（⌄）でキーボード領域いっぱいの複数行グリッド一覧を表示（最大44候補を一覧選択・確定可能）/ Gemini変換を大幅高速化（プロンプト＆JSONスキーマ軽量化・alts生成削除・HTTP keep-alive接続再利用・自動起動ディレイ760ms→350ms）"
           fi

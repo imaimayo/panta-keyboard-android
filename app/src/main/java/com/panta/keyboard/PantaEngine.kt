@@ -244,6 +244,50 @@ class PantaEngine(context: Context) {
         return if (idx > 0) full.substring(0, idx) else full
     }
 
+    data class CandEntry(val text: String, val read: String, val isPrefix: Boolean = false)
+
+    fun getRichCandidates(
+        reading: String,
+        extraAlts: List<String> = emptyList(),
+        includePrefix: Boolean = true,
+        maxExact: Int = 24,
+        maxPrefix: Int = 18
+    ): List<CandEntry> {
+        val exact = getCandidates(reading, extraAlts)
+        val kata = if (reading.length >= 2) JapaneseLexicon.hiraganaToKatakana(reading) else ""
+        val exactMain = exact.filter { it != reading && it != kata }.take(maxExact)
+        val fallbacks = buildList {
+            if (reading.isNotEmpty()) add(reading)
+            if (kata.isNotEmpty() && kata != reading) add(kata)
+        }
+        val preds = if (includePrefix && reading.isNotEmpty()) {
+            JapaneseLexicon.lookupPrefixCandidates(reading, maxPrefix)
+        } else {
+            emptyList()
+        }
+
+        val out = ArrayList<CandEntry>(exactMain.size + preds.size + fallbacks.size)
+        val seen = HashSet<String>(64)
+
+        // Gboard-style interleaving: top 4 exact kanji -> top 4 compound predictions -> remaining homophones -> remaining predictions -> kana fallbacks
+        for (s in exactMain.take(4)) {
+            if (seen.add(s)) out.add(CandEntry(s, reading, false))
+        }
+        for ((pr, ps) in preds.take(4)) {
+            if (seen.add(ps)) out.add(CandEntry(ps, pr, true))
+        }
+        for (s in exactMain.drop(4)) {
+            if (seen.add(s)) out.add(CandEntry(s, reading, false))
+        }
+        for ((pr, ps) in preds.drop(4)) {
+            if (seen.add(ps)) out.add(CandEntry(ps, pr, true))
+        }
+        for (fb in fallbacks) {
+            if (seen.add(fb)) out.add(CandEntry(fb, reading, false))
+        }
+        return out
+    }
+
     fun getCandidates(reading: String, extraAlts: List<String> = emptyList()): List<String> {
         val out = mutableListOf<String>()
         learnedOrder[reading]?.forEach { if (it !in out) out.add(it) }

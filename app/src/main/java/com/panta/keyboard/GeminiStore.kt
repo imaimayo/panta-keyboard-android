@@ -18,8 +18,8 @@ object GeminiStore {
     const val DEFAULT_MODEL = "gemini-3.5-flash-lite"
     val PRESET_MODELS = listOf(
         "gemini-3.5-flash-lite" to "Gemini 3.5 Flash-Lite（高速・おすすめ）",
-        "gemini-3.6-flash" to "Gemini 3.6 Flash（高精度）",
-        "gemini-2.5-flash-lite" to "Gemini 2.5 Flash-Lite（互換）"
+        "gemini-flash-lite-latest" to "Gemini Flash-Lite Latest（常に最新高速版）",
+        "gemini-3.6-flash" to "Gemini 3.6 Flash（高精度）"
     )
 
     private const val PREFS_SETTINGS = "panta_gemini_settings"
