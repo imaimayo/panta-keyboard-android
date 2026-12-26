@@ -32,18 +32,18 @@ jobs:
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: PantaKeyboard-v2.0.0
-          path: app/build/outputs/apk/debug/PantaKeyboard-v2.0.0-debug.apk
+          name: PantaKeyboard-v3.0.0
+          path: app/build/outputs/apk/debug/PantaKeyboard-v3.0.0-debug.apk
 
-      - name: Upload APK to Release v2.0.0
+      - name: Upload APK to Release v3.0.0
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          cp app/build/outputs/apk/debug/PantaKeyboard-v2.0.0-debug.apk PantaKeyboard-v2.0.0.apk
-          if gh release view v2.0.0 >/dev/null 2>&1; then
-            gh release upload v2.0.0 PantaKeyboard-v2.0.0.apk --clobber
+          cp app/build/outputs/apk/debug/PantaKeyboard-v3.0.0-debug.apk PantaKeyboard-v3.0.0.apk
+          if gh release view v3.0.0 >/dev/null 2>&1; then
+            gh release upload v3.0.0 PantaKeyboard-v3.0.0.apk --clobber
           else
-            gh release create v2.0.0 PantaKeyboard-v2.0.0.apk \
-              --title "Panta Keyboard v2.0.0" \
-              --notes "Panta-Morphe 準拠アップデート: Lucide ベクターアイコン・設定画面再構成（日本語入力トグル / 12キー形状スライダー＆プリセット / 単語の登録）・文節編集バー強化"
+            gh release create v3.0.0 PantaKeyboard-v3.0.0.apk \
+              --title "Panta Keyboard v3.0.0" \
+              --notes "Panta-Morphe 忠実移植: 59回タップ&フリック計測 / 12回タップ計測（FitShape・FitActivity）・Voronoiセル有機キー形状・フリック向き個別学習・ドラッグ＆衝突回避調整・液体ガラス（AGSL屈折シェーダー＋公式5壁紙＋画像追加）・Material 3 Expressive UI・Lucideアイコン・公式アプリアイコン"
           fi

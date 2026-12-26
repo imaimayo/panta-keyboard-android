@@ -3,9 +3,11 @@
 
     <application
         android:allowBackup="true"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher_round"
         android:label="@string/app_name"
         android:supportsRtl="true"
-        android:theme="@style/Theme.AppCompat.Light.DarkActionBar">
+        android:theme="@android:style/Theme.DeviceDefault.DayNight">
 
         <activity
             android:name=".SettingsActivity"
@@ -16,6 +18,23 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <activity
+            android:name=".FitSettingsActivity"
+            android:exported="false"
+            android:label="12キーの形" />
+
+        <activity
+            android:name=".FitActivity"
+            android:exported="false"
+            android:label="12キーの形を測る"
+            android:windowSoftInputMode="adjustResize|stateAlwaysVisible" />
+
+        <activity
+            android:name=".GlassActivity"
+            android:exported="false"
+            android:label="液体ガラス"
+            android:windowSoftInputMode="adjustResize" />
 
         <service
             android:name=".PantaInputMethodService"

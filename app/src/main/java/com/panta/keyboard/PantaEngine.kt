@@ -13,73 +13,213 @@ data class GhostSuggestion(
     val prefixReplace: Boolean = false
 )
 
-enum class KeyShapePreset(val label: String, val tilt: Float, val scale: Float) {
-    STANDARD("標準", 0f, 1.0f),
-    RIGHT("右手の親指", -5f, 0.94f),
-    LEFT("左手の親指", 5f, 0.94f),
-    SPLIT("両手の親指", 0f, 0.91f),
-    SLANT("斜め", -8f, 0.95f),
-    CUSTOM("自分の形", 0f, 1.0f);
-
-    fun offsetDp(col: Int, row: Int): Pair<Float, Float> = when (this) {
-        STANDARD, CUSTOM -> 0f to 0f
-        RIGHT -> (6f + row * 2.5f) to ((3 - col) * 4.5f)
-        LEFT -> (-6f - row * 2.5f) to (col * 4.5f)
-        SPLIT -> (if (col < 2) -7f else 7f) to (kotlin.math.abs(col - 1.5f) * 3f)
-        SLANT -> ((row - 1.5f) * 6f) to ((1.5f - col) * 4f)
-    }
-}
-
 class PantaEngine(context: Context) {
-    private val prefs = context.getSharedPreferences("panta_ime_prefs", Context.MODE_PRIVATE)
+    private val prefs = FitLayouts.prefs(context)
 
     val userWords = mutableListOf<UserWord>()
+    private val learnedOrder = mutableMapOf<String, MutableList<String>>()
+
+    var hideCandidatesUntilFocus: Boolean
+        get() = prefs.getBoolean("strip.hide_candidates_until_focus", true)
+        set(value) = prefs.edit().putBoolean("strip.hide_candidates_until_focus", value).apply()
+
+    var autoCanonicalEnabled: Boolean
+        get() = prefs.getBoolean("bridge.meltype_auto_canonical", true)
+        set(value) = prefs.edit().putBoolean("bridge.meltype_auto_canonical", value).apply()
+
+    var learningEnabled: Boolean
+        get() = prefs.getBoolean("learning.enabled", true)
+        set(value) = prefs.edit().putBoolean("learning.enabled", value).apply()
 
     private val baseDict: Map<String, List<String>> = mapOf(
+        // Greetings & common expressions
         "こんにちは" to listOf("こんにちは", "今日は"),
         "こんばんは" to listOf("こんばんは", "今晩は"),
+        "おはよう" to listOf("おはよう", "お早う"),
+        "おはようございます" to listOf("おはようございます"),
         "ありがとう" to listOf("ありがとう", "有難う"),
-        "ございます" to listOf("ございます", "御座います"),
+        "ありがとうございます" to listOf("ありがとうございます"),
+        "ありがとうございました" to listOf("ありがとうございました"),
         "よろしく" to listOf("よろしく", "宜しく"),
         "おねがいします" to listOf("お願いします", "おねがいします"),
+        "よろしくおねがいします" to listOf("よろしくお願いします"),
         "すみません" to listOf("すみません", "済みません"),
-        "おはよう" to listOf("おはよう", "お早う"),
+        "ごめんなさい" to listOf("ごめんなさい"),
+        "おつかれさま" to listOf("お疲れ様", "おつかれさま"),
+        "おつかれさまです" to listOf("お疲れ様です"),
         "わかりました" to listOf("わかりました", "分かりました"),
-        "できる" to listOf("できる", "出来る"),
-        "できること" to listOf("できること", "出来ること"),
-        "こと" to listOf("こと", "事"),
+        "りょうかい" to listOf("了解"),
+        "だいじょうぶ" to listOf("大丈夫"),
+        "ほんとう" to listOf("本当", "ほんとう"),
+        "ほんと" to listOf("本当", "ほんと"),
+        "なるほど" to listOf("なるほど"),
+        "たしかに" to listOf("確かに", "たしかに"),
+        "ちょっと" to listOf("ちょっと", "一寸"),
+        "やっぱり" to listOf("やっぱり"),
+        "ちなみに" to listOf("ちなみに", "因みに"),
+        // Pronouns & people
         "わたし" to listOf("私", "わたし", "ワタシ"),
+        "ぼく" to listOf("僕", "ぼく"),
+        "おれ" to listOf("俺", "おれ"),
+        "じぶん" to listOf("自分"),
         "あなた" to listOf("あなた", "貴方"),
+        "みんな" to listOf("みんな", "皆"),
+        "ひと" to listOf("人", "ひと"),
+        "ともだち" to listOf("友達"),
+        "かぞく" to listOf("家族"),
+        "せんせい" to listOf("先生"),
+        "かいしゃ" to listOf("会社"),
+        // Time
+        "いま" to listOf("今", "いま"),
         "きょう" to listOf("今日", "きょう", "京"),
         "あした" to listOf("明日", "あした"),
         "きのう" to listOf("昨日", "きのう"),
+        "あさって" to listOf("明後日"),
+        "まいにち" to listOf("毎日"),
+        "こんしゅう" to listOf("今週"),
+        "らいしゅう" to listOf("来週"),
+        "せんしゅう" to listOf("先週"),
+        "じかん" to listOf("時間"),
+        "あさ" to listOf("朝"),
+        "ひる" to listOf("昼"),
+        "よる" to listOf("夜"),
+        "しゅうまつ" to listOf("週末"),
+        "たんじょうび" to listOf("誕生日"),
+        // Everyday nouns
         "てんき" to listOf("天気", "転機"),
+        "あめ" to listOf("雨", "飴"),
+        "はれ" to listOf("晴れ"),
+        "くもり" to listOf("曇り"),
         "にほん" to listOf("日本", "二本"),
         "にほんご" to listOf("日本語"),
+        "えいご" to listOf("英語"),
+        "ことば" to listOf("言葉"),
+        "もじ" to listOf("文字"),
         "にゅうりょく" to listOf("入力"),
         "へんかん" to listOf("変換"),
         "きーぼーど" to listOf("キーボード"),
         "ぶんせつ" to listOf("文節"),
+        "ぶんしょう" to listOf("文章"),
         "たんご" to listOf("単語"),
         "とうろく" to listOf("登録"),
         "ほぞん" to listOf("保存"),
         "さくじょ" to listOf("削除"),
         "せってい" to listOf("設定"),
-        "こもれび" to listOf("木漏れ日", "こもれび"),
+        "へんしゅう" to listOf("編集"),
+        "そうさ" to listOf("操作"),
+        "がめん" to listOf("画面"),
+        "すまほ" to listOf("スマホ"),
+        "あぷり" to listOf("アプリ"),
+        "けいたい" to listOf("携帯"),
+        "でんわ" to listOf("電話"),
+        "めーる" to listOf("メール"),
+        "れんらく" to listOf("連絡"),
+        "しごと" to listOf("仕事"),
+        "べんきょう" to listOf("勉強"),
+        "がっこう" to listOf("学校"),
+        "えき" to listOf("駅"),
+        "でんしゃ" to listOf("電車"),
+        "ばしょ" to listOf("場所"),
+        "みせ" to listOf("店"),
+        "いえ" to listOf("家"),
+        "へや" to listOf("部屋"),
+        "ごはん" to listOf("ご飯", "ごはん"),
+        "みず" to listOf("水"),
+        "おちゃ" to listOf("お茶"),
         "こーひー" to listOf("コーヒー", "珈琲"),
+        "こもれび" to listOf("木漏れ日", "こもれび"),
         "こもれびこーひー" to listOf("木漏れ日コーヒー", "木漏れ日珈琲"),
+        "きっさてん" to listOf("喫茶店"),
         "かぐや" to listOf("かぐや", "輝夜"),
         "めぞん" to listOf("めぞん", "メゾン"),
-        "きっさてん" to listOf("喫茶店"),
+        "おかね" to listOf("お金"),
+        "かいもの" to listOf("買い物"),
+        "よてい" to listOf("予定"),
+        "りょこう" to listOf("旅行"),
+        "しゃしん" to listOf("写真"),
+        "おんがく" to listOf("音楽"),
+        "えいが" to listOf("映画"),
+        "げーむ" to listOf("ゲーム"),
+        "ぷれぜんと" to listOf("プレゼント"),
+        // Verbs & adjectives
+        "できる" to listOf("できる", "出来る"),
+        "できること" to listOf("できること", "出来ること"),
+        "こと" to listOf("こと", "事"),
+        "もの" to listOf("もの", "物"),
+        "ところ" to listOf("ところ", "所"),
+        "たべる" to listOf("食べる"),
         "たべました" to listOf("食べました"),
+        "のむ" to listOf("飲む"),
         "のみました" to listOf("飲みました"),
+        "いく" to listOf("行く"),
         "いきます" to listOf("行きます"),
+        "いきました" to listOf("行きました"),
+        "くる" to listOf("来る"),
+        "きます" to listOf("来ます"),
+        "みる" to listOf("見る", "観る"),
         "みます" to listOf("見ます"),
+        "きく" to listOf("聞く", "聴く"),
+        "かく" to listOf("書く", "描く"),
+        "よむ" to listOf("読む"),
+        "かう" to listOf("買う"),
+        "つかう" to listOf("使う"),
+        "つかいます" to listOf("使います"),
+        "つくる" to listOf("作る"),
+        "おもう" to listOf("思う"),
+        "しる" to listOf("知る"),
+        "わかる" to listOf("分かる", "わかる"),
+        "ある" to listOf("ある", "有る"),
+        "あります" to listOf("あります"),
+        "いる" to listOf("いる", "居る"),
+        "います" to listOf("います"),
+        "する" to listOf("する"),
         "します" to listOf("します"),
-        "です" to listOf("です"),
-        "ます" to listOf("ます"),
+        "しました" to listOf("しました"),
+        "して" to listOf("して"),
+        "なる" to listOf("なる"),
+        "なります" to listOf("なります"),
+        "おねがい" to listOf("お願い"),
+        "かくにん" to listOf("確認"),
+        "ちょうせい" to listOf("調整"),
+        "がくしゅう" to listOf("学習"),
+        "きどう" to listOf("起動"),
         "いい" to listOf("いい", "良い"),
+        "よい" to listOf("良い", "よい"),
         "すごい" to listOf("すごい", "凄い"),
+        "たのしい" to listOf("楽しい"),
+        "うれしい" to listOf("嬉しい"),
+        "おいしい" to listOf("美味しい", "おいしい"),
+        "さむい" to listOf("寒い"),
+        "あつい" to listOf("暑い", "熱い"),
+        "はやい" to listOf("早い", "速い"),
+        "おそい" to listOf("遅い"),
+        "おおきい" to listOf("大きい"),
+        "ちいさい" to listOf("小さい"),
+        "あたらしい" to listOf("新しい"),
+        "便利" to listOf("便利"),
+        "べんり" to listOf("便利"),
+        "かんたん" to listOf("簡単"),
+        "むずかしい" to listOf("難しい"),
+        "たいへん" to listOf("大変"),
+        "すき" to listOf("好き"),
+        "ほしい" to listOf("欲しい"),
+        "つかれた" to listOf("疲れた"),
+        "ねむい" to listOf("眠い"),
+        "おなかすいた" to listOf("お腹すいた"),
+        "です" to listOf("です"),
+        "でした" to listOf("でした"),
+        "ます" to listOf("ます"),
+        "ました" to listOf("ました"),
+        "ません" to listOf("ません"),
+        "ない" to listOf("ない"),
+        "から" to listOf("から"),
+        "まで" to listOf("まで"),
+        "けど" to listOf("けど"),
+        "ので" to listOf("ので"),
+        "でも" to listOf("でも"),
+        "また" to listOf("また"),
+        "まだ" to listOf("まだ"),
+        "もう" to listOf("もう"),
         "は" to listOf("は"),
         "が" to listOf("が"),
         "を" to listOf("を"),
@@ -88,11 +228,15 @@ class PantaEngine(context: Context) {
         "の" to listOf("の"),
         "と" to listOf("と"),
         "も" to listOf("も"),
+        "へ" to listOf("へ"),
+        "や" to listOf("や"),
+        "か" to listOf("か"),
         "ね" to listOf("ね"),
         "よ" to listOf("よ")
     )
 
     private val predictions = listOf(
+        GhostSuggestion("たんじょうび", "誕生日プレゼント", "たんじょうびぷれぜんと"),
         GhostSuggestion("かぐや", "かぐや様は告らせたい〜天才たちの恋愛頭脳戦〜", "かぐやさまはこくらせたいてんさいたちのれんあいずのうせん"),
         GhostSuggestion("かぐや", "かぐや姫", "かぐやひめ"),
         GhostSuggestion("めぞんい", "めぞん一刻", "めぞんいっこく", prefixReplace = true),
@@ -100,11 +244,13 @@ class PantaEngine(context: Context) {
         GhostSuggestion("ありがとう", "ありがとうございます", "ありがとうございます"),
         GhostSuggestion("ありがとう", "ありがとうございました", "ありがとうございました"),
         GhostSuggestion("よろしく", "よろしくお願いします", "よろしくおねがいします"),
+        GhostSuggestion("おつかれ", "お疲れ様です", "おつかれさまです"),
         GhostSuggestion("こんにちは", "こんにちは！いい天気ですね", "こんにちは"),
         GhostSuggestion("こもれび", "木漏れ日コーヒー", "こもれびこーひー"),
         GhostSuggestion("にほんご", "日本語入力", "にほんごにゅうりょく"),
         GhostSuggestion("きーぼ", "キーボード", "きーぼーど"),
-        GhostSuggestion("ぶんせ", "文節編集バー", "ぶんせつへんしゅうばー")
+        GhostSuggestion("ぶんせ", "文節編集バー", "ぶんせつへんしゅうばー"),
+        GhostSuggestion("おねが", "お願いします", "おねがいします")
     )
 
     val romajiTypoMap = mapOf(
@@ -118,7 +264,24 @@ class PantaEngine(context: Context) {
         "wakarimshita" to "わかりました",
         "tabeamshita" to "食べました",
         "nihogno" to "にほんご",
-        "nyurykou" to "にゅうりょく"
+        "nyurykou" to "にゅうりょく",
+        "otsukaresma" to "おつかれさま"
+    )
+
+    val canonicalEnglish = mapOf(
+        "iphone" to "iPhone",
+        "ipad" to "iPad",
+        "macbook" to "MacBook",
+        "github" to "GitHub",
+        "google" to "Google",
+        "youtube" to "YouTube",
+        "android" to "Android",
+        "pixel" to "Pixel",
+        "line" to "LINE",
+        "gboard" to "Gboard",
+        "panta" to "Panta",
+        "typescript" to "TypeScript",
+        "javascript" to "JavaScript"
     )
 
     val romajiTable = mapOf(
@@ -138,12 +301,19 @@ class PantaEngine(context: Context) {
         "ba" to "ば", "bi" to "び", "bu" to "ぶ", "be" to "べ", "bo" to "ぼ",
         "pa" to "ぱ", "pi" to "ぴ", "pu" to "ぷ", "pe" to "ぺ", "po" to "ぽ",
         "kya" to "きゃ", "kyu" to "きゅ", "kyo" to "きょ",
-        "sha" to "しゃ", "shu" to "しゅ", "sho" to "しょ",
-        "cha" to "ちゃ", "chu" to "ちゅ", "cho" to "ちょ",
+        "gya" to "ぎゃ", "gyu" to "ぎゅ", "gyo" to "ぎょ",
+        "sha" to "しゃ", "shu" to "しゅ", "sho" to "しょ", "sya" to "しゃ", "syu" to "しゅ", "syo" to "しょ",
+        "ja" to "じゃ", "ju" to "じゅ", "jo" to "じょ", "jya" to "じゃ", "jyu" to "じゅ", "jyo" to "じょ",
+        "cha" to "ちゃ", "chu" to "ちゅ", "cho" to "ちょ", "tya" to "ちゃ", "tyu" to "ちゅ", "tyo" to "ちょ",
         "nya" to "にゃ", "nyu" to "にゅ", "nyo" to "にょ",
         "hya" to "ひゃ", "hyu" to "ひゅ", "hyo" to "ひょ",
+        "bya" to "びゃ", "byu" to "びゅ", "byo" to "びょ",
+        "pya" to "ぴゃ", "pyu" to "ぴゅ", "pyo" to "ぴょ",
         "mya" to "みゃ", "myu" to "みゅ", "myo" to "みょ",
         "rya" to "りゃ", "ryu" to "りゅ", "ryo" to "りょ",
+        "fa" to "ふぁ", "fi" to "ふぃ", "fe" to "ふぇ", "fo" to "ふぉ",
+        "thi" to "てぃ", "dhi" to "でぃ", "la" to "ぁ", "li" to "ぃ", "lu" to "ぅ", "le" to "ぇ", "lo" to "ぉ",
+        "ltu" to "っ", "xtu" to "っ", "ltsu" to "っ",
         "-" to "ー", "," to "、", "." to "。", "!" to "！", "?" to "？"
     )
 
@@ -153,33 +323,17 @@ class PantaEngine(context: Context) {
         "た" to "だ", "だ" to "た", "ち" to "ぢ", "ぢ" to "ち", "つ" to "っ", "っ" to "づ", "づ" to "つ", "て" to "で", "で" to "て", "と" to "ど", "ど" to "と",
         "は" to "ば", "ば" to "ぱ", "ぱ" to "は", "ひ" to "び", "び" to "ぴ", "ぴ" to "ひ", "ふ" to "ぶ", "ぶ" to "ぷ", "ぷ" to "ふ", "へ" to "べ", "べ" to "ぺ", "ぺ" to "へ", "ほ" to "ぼ", "ぼ" to "ぽ", "ぽ" to "ほ",
         "あ" to "ぁ", "ぁ" to "あ", "い" to "ぃ", "ぃ" to "い", "う" to "ぅ", "ぅ" to "う", "え" to "ぇ", "ぇ" to "え", "お" to "ぉ", "ぉ" to "お",
-        "や" to "ゃ", "ゃ" to "や", "ゆ" to "ゅ", "ゅ" to "ゆ", "よ" to "ょ", "ょ" to "よ"
+        "や" to "ゃ", "ゃ" to "や", "ゆ" to "ゅ", "ゅ" to "ゆ", "よ" to "ょ", "ょ" to "よ",
+        "わ" to "ゎ", "ゎ" to "わ"
     )
 
     init {
         loadUserWords()
+        loadLearning()
     }
 
-    fun getPreset(): KeyShapePreset {
-        val name = prefs.getString("shape_preset", KeyShapePreset.STANDARD.name)
-        return runCatching { KeyShapePreset.valueOf(name ?: "") }.getOrDefault(KeyShapePreset.STANDARD)
-    }
-
-    fun setPreset(preset: KeyShapePreset) {
-        prefs.edit().putString("shape_preset", preset.name).apply()
-    }
-
-    fun getTilt(): Float = prefs.getFloat("shape_tilt", getPreset().tilt)
-    fun setTilt(tilt: Float) = prefs.edit().putFloat("shape_tilt", tilt).apply()
-
-    fun getScale(): Float = prefs.getFloat("shape_scale", getPreset().scale)
-    fun setScale(scale: Float) = prefs.edit().putFloat("shape_scale", scale).apply()
-
-    fun isShapeEnabled(): Boolean = prefs.getBoolean("shape_enabled", true)
-    fun setShapeEnabled(enabled: Boolean) = prefs.edit().putBoolean("shape_enabled", enabled).apply()
-
-    fun isGhostEnabled(): Boolean = prefs.getBoolean("ghost_enabled", true)
-    fun setGhostEnabled(enabled: Boolean) = prefs.edit().putBoolean("ghost_enabled", enabled).apply()
+    fun isGhostEnabled(): Boolean = prefs.getBoolean("strip.completion", true)
+    fun setGhostEnabled(enabled: Boolean) = prefs.edit().putBoolean("strip.completion", enabled).apply()
 
     fun isTypoAutoFixEnabled(): Boolean = prefs.getBoolean("typo_autofix_enabled", true)
     fun setTypoAutoFixEnabled(enabled: Boolean) = prefs.edit().putBoolean("typo_autofix_enabled", enabled).apply()
@@ -195,6 +349,20 @@ class PantaEngine(context: Context) {
             userWords.removeAt(index)
             saveUserWords()
         }
+    }
+
+    fun recordChoice(reading: String, chosen: String) {
+        if (!learningEnabled || reading.isEmpty() || chosen.isEmpty()) return
+        val list = learnedOrder.getOrPut(reading) { mutableListOf() }
+        list.remove(chosen)
+        list.add(0, chosen)
+        if (list.size > 10) list.removeAt(list.lastIndex)
+        saveLearning()
+    }
+
+    fun clearLearning() {
+        learnedOrder.clear()
+        prefs.edit().remove("learning.order").apply()
     }
 
     fun stripTrailingParticle(word: String, read: String): Triple<String, String, String> {
@@ -214,8 +382,12 @@ class PantaEngine(context: Context) {
 
     fun getCandidates(reading: String): List<String> {
         val out = mutableListOf<String>()
+        learnedOrder[reading]?.forEach { if (it !in out) out.add(it) }
         userWords.filter { it.reading == reading }.forEach { if (it.word !in out) out.add(it.word) }
         baseDict[reading]?.forEach { if (it !in out) out.add(it) }
+        if (autoCanonicalEnabled) {
+            canonicalEnglish[reading.lowercase()]?.let { if (it !in out) out.add(0, it) }
+        }
         if (reading !in out) out.add(reading)
         return out
     }
@@ -250,6 +422,42 @@ class PantaEngine(context: Context) {
         return predictions.filter { kana.endsWith(it.trigger) }.take(4)
     }
 
+    /** Consumes romaji buffer converting double consonants (tt->っt), n before consonant (->ん), and syllables. */
+    fun consumeRomaji(currentBuf: String): Pair<String, String> {
+        var buf = currentBuf
+        val out = StringBuilder()
+        while (buf.isNotEmpty()) {
+            val lower = buf.lowercase()
+            // Double consonant -> っ (except nn)
+            if (lower.length >= 2 && lower[0] == lower[1] && lower[0] in "bcdfghjklmpqrstvwxyz" && lower[0] != 'n') {
+                out.append("っ")
+                buf = buf.substring(1)
+                continue
+            }
+            // 'n' before non-vowel non-y non-n
+            if (lower.length >= 2 && lower[0] == 'n' && lower[1] !in "aiueony") {
+                out.append("ん")
+                buf = buf.substring(1)
+                continue
+            }
+            var matched = false
+            for (len in listOf(4, 3, 2, 1)) {
+                if (lower.length >= len) {
+                    val head = lower.substring(0, len)
+                    val kana = romajiTable[head]
+                    if (kana != null) {
+                        out.append(kana)
+                        buf = buf.substring(len)
+                        matched = true
+                        break
+                    }
+                }
+            }
+            if (!matched) break
+        }
+        return out.toString() to buf
+    }
+
     private fun loadUserWords() {
         val raw = prefs.getString("user_words", "[]") ?: "[]"
         userWords.clear()
@@ -266,5 +474,29 @@ class PantaEngine(context: Context) {
             arr.put(JSONObject().put("w", it.word).put("r", it.reading))
         }
         prefs.edit().putString("user_words", arr.toString()).apply()
+    }
+
+    private fun loadLearning() {
+        val raw = prefs.getString("learning.order", "{}") ?: "{}"
+        learnedOrder.clear()
+        runCatching {
+            val obj = JSONObject(raw)
+            obj.keys().forEach { key ->
+                val arr = obj.getJSONArray(key)
+                val list = mutableListOf<String>()
+                for (i in 0 until arr.length()) list.add(arr.getString(i))
+                learnedOrder[key] = list
+            }
+        }
+    }
+
+    private fun saveLearning() {
+        val obj = JSONObject()
+        learnedOrder.forEach { (k, v) ->
+            val arr = JSONArray()
+            v.forEach { arr.put(it) }
+            obj.put(k, arr)
+        }
+        prefs.edit().putString("learning.order", obj.toString()).apply()
     }
 }
