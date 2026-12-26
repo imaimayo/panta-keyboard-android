@@ -46,6 +46,7 @@ class SettingsActivity : Activity() {
     private lateinit var engine: PantaEngine
     private lateinit var fitSummary: TextView
     private lateinit var wordSummary: TextView
+    private lateinit var learningSummary: TextView
     private lateinit var geminiKeySummary: TextView
     private lateinit var geminiModelSummary: TextView
     private lateinit var glassGallery: LinearLayout
@@ -270,31 +271,46 @@ class SettingsActivity : Activity() {
         // Section: Learning
         list.addView(M3Views.sectionHeader(this, c, "学習"))
         val learnSw = M3Views.M3Switch(this, c, engine.learningEnabled).apply {
-            setOnChange { engine.learningEnabled = it }
+            setOnChange {
+                engine.learningEnabled = it
+                refreshSummaries()
+            }
         }
         list.addView(M3Views.groupRow(
             this, c,
-            "変換候補の学習",
-            "選んだ候補を次回から先頭に出します",
+            "使っている間の自動学習",
+            "押し位置・フリック角度・打ち間違い・変換候補・よく使う続きを端末内で学習します（パスワード欄は除外）",
             true, false, learnSw
         ) { learnSw.toggle() }, M3Views.rowParams(this, true))
 
+        val statsRow = M3Views.groupRow(
+            this, c,
+            "学習の進み具合",
+            "",
+            false, false, null, null
+        )
+        learningSummary = statsRow.tag as TextView
+        list.addView(statsRow, M3Views.rowParams(this, false))
+
         list.addView(M3Views.groupRow(
             this, c,
-            "学習履歴をリセット",
-            "登録した単語は消えません",
+            "学習データをリセット",
+            "登録した単語と手動で測った12キーの形は消えません",
             false, true, chevron()
         ) {
             AlertDialog.Builder(this)
-                .setMessage("変換候補の学習履歴をリセットしますか？")
+                .setMessage("押し位置・フリック癖・打ち間違い・変換候補の学習データをリセットしますか？")
                 .setNegativeButton("キャンセル", null)
-                .setPositiveButton("リセット") { _, _ -> engine.clearLearning() }
+                .setPositiveButton("リセット") { _, _ ->
+                    engine.clearLearning()
+                    refreshSummaries()
+                }
                 .show()
         }, M3Views.rowParams(this, false))
 
         list.addView(M3Views.text(
             this,
-            "本アプリは Panta-Morphe の「12キーの形」「液体ガラス」「Material 3 Expressive UI」「Lucide アイコン」を単独 Android IME として移植し、SKK-JISYO.ML（GPL-2.0 / 約4.5万語）＋ Viterbi DP 文節分割・英語直接入力モード・Gemini AI 訂正＆文脈変換を追加したものです。\n※ API キーは Android Keystore（AES-GCM）で端末内に暗号化保存され、パスワード欄・PIN 欄の入力内容は外部に送信されません。",
+            "本アプリは Panta-Morphe の「12キーの形」「液体ガラス」「Material 3 Expressive UI」「Lucide アイコン」を単独 Android IME として移植し、SKK-JISYO.ML（GPL-2.0 / 約4.5万語）＋ Viterbi DP 文節分割・英語フリック＆直接入力・使用中の自動学習・Gemini AI 訂正＆文脈変換を追加したものです。\n※ 学習データと API キー（Android Keystore AES-GCM 暗号化）は端末内にのみ保存され、パスワード欄・PIN 欄の入力内容は外部送信・学習されません。",
             11.5f,
             c.onSurfaceVariant
         ).apply {
@@ -324,6 +340,14 @@ class SettingsActivity : Activity() {
         val m = GeminiStore.model(this)
         val presetLabel = GeminiStore.PRESET_MODELS.firstOrNull { it.first == m }?.second
         geminiModelSummary.text = presetLabel ?: m
+
+        val hs = HabitLearner.stats(this)
+        val lc = engine.learnedCount()
+        learningSummary.text = if (!hs.hasAny && lc == 0) {
+            "まだデータがありません。普段どおり入力すると少しずつ最適化されます"
+        } else {
+            "タップ ${hs.totalTaps}回・フリック ${hs.totalFlicks}回・誤字 ${hs.typoCount}件・変換 ${lc}語・続き ${hs.phraseCount}組"
+        }
 
         val n = engine.userWords.size
         wordSummary.text = if (n == 0) {

@@ -11,8 +11,8 @@ android {
         applicationId = "com.panta.keyboard"
         minSdk = 26
         targetSdk = 34
-        versionCode = 7
-        versionName = "3.2.0"
+        versionCode = 8
+        versionName = "3.3.0"
         setProperty("archivesBaseName", "PantaKeyboard-v$versionName")
     }
 

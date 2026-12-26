@@ -14,6 +14,7 @@ data class GhostSuggestion(
 )
 
 class PantaEngine(context: Context) {
+    private val appContext = context.applicationContext
     private val prefs = FitLayouts.prefs(context)
 
     val userWords = mutableListOf<UserWord>()
@@ -197,9 +198,12 @@ class PantaEngine(context: Context) {
         saveLearning()
     }
 
+    fun learnedCount(): Int = learnedOrder.size
+
     fun clearLearning() {
         learnedOrder.clear()
         prefs.edit().remove("learning.order").apply()
+        HabitLearner.reset(appContext)
     }
 
     fun stripTrailingParticle(word: String, read: String): Triple<String, String, String> {
@@ -280,7 +284,14 @@ class PantaEngine(context: Context) {
 
     fun findGhosts(kana: String): List<GhostSuggestion> {
         if (kana.isEmpty()) return emptyList()
-        return predictions.filter { kana.endsWith(it.trigger) }.take(4)
+        val out = mutableListOf<GhostSuggestion>()
+        if (learningEnabled) {
+            out.addAll(HabitLearner.suggestFollowUps(appContext, kana))
+        }
+        predictions.filter { kana.endsWith(it.trigger) }.forEach { p ->
+            if (out.none { it.full == p.full }) out.add(p)
+        }
+        return out.take(4)
     }
 
     /** Consumes romaji buffer converting double consonants (tt->っt), n before consonant (->ん), and syllables. */

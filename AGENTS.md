@@ -18,6 +18,11 @@
   - `KANA_12` (Voronoi 12-key `FitBoardView`), `EN_12` (Voronoi 12-key English alphabet flick reusing user's calibrated key positions & flick angles, `FitShape.EN_ROWS`), `ROMAJI` (QWERTY romaji-to-kana), `EN` (direct QWERTY English alphabet with Shift/double-tap Caps Lock), `NUM` (numbers + URL/email symbols), `EMOJI` (symbols).
   - `FitBoardView` key `15` (`あa1` / `a1あ`) cycles `KANA_12` → `EN_12` → `NUM`.
   - `EN_12` key `9` (`a/A`) toggles the last character's case while composing (or Shift when empty), and flick UP toggles Shift/Caps anytime.
+- **Continuous On-Device Learning (`HabitLearner.kt`)**:
+  - Stores clamped additive offsets (`dx/dy` ±10 units, `da` ±22°) in `panta_habits` without mutating the user's saved `FitLayouts` shape.
+  - Uses residual EMA updates and confirm-gating (a staged touch is confirmed only when typing continues or commits; Backspace/Undo/Cancel discards it).
+  - Records accepted Gemini/offline typo fixes for 0 ms offline reuse, suppresses rules when the user taps `戻す`, and records frequent segment-reading bigrams for personalized ghost suggestions.
+  - Always disabled on password/PIN fields and calibration sessions (`FitBridge.host() != null`); disk writes are batched.
 - **UI & Icons**:
   - No emojis in UI chrome (`LucideIcon.java` 24x24 2px monoline icons, round cap/join, `2..22` safe zone).
   - Follow Material 3 Expressive components in `M3Views.java` and `Palette.java`.

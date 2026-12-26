@@ -95,6 +95,7 @@ class PantaInputMethodService : InputMethodService(), FitBoardView.KeyListener {
     private var lastCommitted = ""
 
     private var undoSnap: UndoSnapshot? = null
+    private var pendingTypoPair: Pair<String, String>? = null
     private var lastAutoFixedSource = ""
     private var typoBarShowsSettings = false
     private var aiLoading = false
@@ -533,6 +534,7 @@ class PantaInputMethodService : InputMethodService(), FitBoardView.KeyListener {
     }
 
     private fun performUndo() {
+        HabitLearner.discardPending()
         if (typoBar.visibility == View.VISIBLE && !typoBarShowsSettings) {
             restoreUndoSnapshot()
             return
@@ -564,7 +566,12 @@ class PantaInputMethodService : InputMethodService(), FitBoardView.KeyListener {
     private fun restoreUndoSnapshot() {
         val snap = undoSnap ?: return
         cancelTimersAndAi()
-        lastAutoFixedSource = snap.rawKana + snap.romajiBuf + snap.rawEnglish
+        val orig = snap.rawKana + snap.romajiBuf + snap.rawEnglish
+        if (!isPasswordField && orig.isNotEmpty()) {
+            HabitLearner.suppressTypo(this, orig)
+        }
+        pendingTypoPair = null
+        lastAutoFixedSource = orig
         rawKana = snap.rawKana
         romajiBuf = snap.romajiBuf
         rawEnglish = snap.rawEnglish
@@ -600,7 +607,12 @@ class PantaInputMethodService : InputMethodService(), FitBoardView.KeyListener {
 
     private fun handleConvertOrSpace() {
         if (rawEnglish.isNotEmpty()) {
-            val fixed = engine.canonicalizeEnglish(rawEnglish)
+            val fixed = if (!isPasswordField) engine.canonicalizeEnglish(rawEnglish) else rawEnglish
+            if (!isPasswordField) {
+                HabitLearner.confirmPending(this)
+                pendingTypoPair?.let { (w, r) -> HabitLearner.recordTypoFix(this, engine.learningEnabled, w, r) }
+                HabitLearner.flush(this)
+            }
             currentInputConnection?.commitText("$fixed ", 1)
             clearComposingState()
             renderBars()
@@ -934,6 +946,7 @@ class PantaInputMethodService : InputMethodService(), FitBoardView.KeyListener {
         ghostHits = emptyList()
         showGhostList = false
         undoSnap = null
+        pendingTypoPair = null
         if (::regPanel.isInitialized) regPanel.visibility = View.GONE
         if (::typoBar.isInitialized) typoBar.visibility = View.GONE
     }
@@ -945,9 +958,21 @@ class PantaInputMethodService : InputMethodService(), FitBoardView.KeyListener {
             segments.joinToString("") { it.text } + romajiBuf
         }
         if (text.isNotEmpty()) {
-            if (!isPasswordField && rawEnglish.isEmpty()) {
-                segments.forEach { engine.recordChoice(it.read, it.text) }
-                lastCommitted = rawKana
+            if (!isPasswordField) {
+                HabitLearner.confirmPending(this)
+                pendingTypoPair?.let { (w, r) ->
+                    HabitLearner.recordTypoFix(this, engine.learningEnabled, w, r)
+                }
+                if (rawEnglish.isEmpty()) {
+                    segments.forEach { engine.recordChoice(it.read, it.text) }
+                    for (i in 0 until segments.size - 1) {
+                        HabitLearner.recordPhrase(this, engine.learningEnabled, segments[i].read, segments[i + 1].read)
+                    }
+                    lastCommitted = rawKana
+                } else {
+                    lastCommitted = ""
+                }
+                HabitLearner.flush(this)
             } else {
                 lastCommitted = ""
             }

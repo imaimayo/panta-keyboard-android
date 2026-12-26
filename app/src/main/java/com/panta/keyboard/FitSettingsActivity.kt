@@ -96,7 +96,7 @@ class FitSettingsActivity : Activity() {
         val toggleRow = M3Views.groupRow(
             this, c,
             "12キーの形を指に合わせる",
-            "測った位置・傾き・フリックのクセをキーの形と判定に反映します",
+            "測った位置・傾き・フリックのクセを反映し、普段の入力からも少しずつ微調整します",
             true, true, masterSwitch
         ) { masterSwitch.toggle() }
         list.addView(toggleRow, M3Views.rowParams(this, true))

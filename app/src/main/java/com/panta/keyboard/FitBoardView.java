@@ -59,6 +59,7 @@ final class FitBoardView extends View {
     private Palette palette;
     private boolean fitOn;
     private boolean englishMode;
+    private boolean learningAllowed = true;
     private int shiftLevel; // 0 = off, 1 = once, 2 = caps
     private float unit = 1f;
     private float height = FitShape.H;
@@ -123,6 +124,10 @@ final class FitBoardView extends View {
         englishMode = english;
         shiftLevel = shift;
         invalidate();
+    }
+
+    void setLearningAllowed(boolean allowed) {
+        learningAllowed = allowed;
     }
 
     float shapeHeight() {
@@ -236,6 +241,20 @@ final class FitBoardView extends View {
             to = FitShape.stretch(l.keys, l.h, height);
         } else {
             to = standardKeys();
+        }
+        if (learningAllowed && FitBridge.host() == null) {
+            Context ctx = getContext();
+            for (int i = 0; i < Math.min(FitShape.KANA, to.length); i++) {
+                to[i].x += HabitLearner.INSTANCE.tapOffsetX(ctx, i);
+                to[i].y += HabitLearner.INSTANCE.tapOffsetY(ctx, i);
+                for (int d = 0; d < 4; d++) {
+                    float da = HabitLearner.INSTANCE.flickOffsetDeg(ctx, i, d);
+                    if (da != 0f) {
+                        float base = Float.isNaN(to[i].a[d]) ? FitShape.BASE[d] + to[i].t : to[i].a[d];
+                        to[i].a[d] = FitShape.norm(base + da);
+                    }
+                }
+            }
         }
         if (same(to, shape) && outlines != null && paths != null) {
             cut();
@@ -711,6 +730,7 @@ final class FitBoardView extends View {
             performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
 
             if (hitKey == 16) {
+                HabitLearner.INSTANCE.discardPending();
                 keyListener.onBackspaceTick();
                 deleting = true;
                 main.removeCallbacks(deleteRepeat);
@@ -753,6 +773,22 @@ final class FitBoardView extends View {
                 if (a != MotionEvent.ACTION_CANCEL) {
                     if (f.key < FitShape.KANA) {
                         keyListener.onFlickPreview(false, 0f, 0f, f.key, -1);
+                        if (learningAllowed && shape != null && f.key >= 0 && f.key < shape.length) {
+                            FitShape.Key bk = shape[f.key];
+                            float downU = (f.x - area.left) / Math.max(0.01f, unit);
+                            float downV = (f.y - area.top) / Math.max(0.01f, unit);
+                            float fdx = px - f.x, fdy = py - f.y;
+                            float flen = (float) Math.hypot(fdx, fdy);
+                            boolean hasAng = f.dir >= 0 && f.dir < 4 && flen >= 16f * unit;
+                            float measAng = hasAng ? FitShape.angle(fdx, fdy) : 0f;
+                            float baseAng = hasAng
+                                ? (Float.isNaN(bk.a[f.dir]) ? FitShape.BASE[f.dir] + bk.t : bk.a[f.dir])
+                                : 0f;
+                            HabitLearner.INSTANCE.stageTouch(
+                                getContext(), learningAllowed, f.key, f.dir,
+                                downU - bk.x, downV - bk.y, measAng, baseAng, hasAng
+                            );
+                        }
                         if (englishMode) {
                             if (f.key == FitShape.SMALL) {
                                 if (f.dir == -1) {
@@ -781,6 +817,7 @@ final class FitBoardView extends View {
                         keyListener.onSpecialKey(f.key);
                     }
                 } else {
+                    HabitLearner.INSTANCE.discardPending();
                     keyListener.onFlickPreview(false, 0f, 0f, -1, -1);
                 }
             }
